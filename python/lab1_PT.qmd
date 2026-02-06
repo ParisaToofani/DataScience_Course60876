@@ -1,0 +1,198 @@
+---
+title: "Lab 1: Redwood Trees"
+format:
+  html:
+    toc: true
+    number-sections: true
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+```{python}
+# Core imports
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+
+# Course-provided helpers (expected in lab1/python/)
+from python.load import load_lab1_data
+from python.clean import clean_redwood_data, clean_mote_location_data, clean_dates_data
+```
+
+
+## 1. Introduction
+
+In many environmental systems, the “truth” is not just a single number at a single point, it is a pattern that evolves 
+across space and time. Forest canopies are a perfect example: temperature, humidity, and light can shift rapidly within 
+minutes, and those changes are not uniform from the ground to the top of a tree. The problem is that our usual measurement 
+tools often behave like flashlights: they illuminate a few points, but they do not reveal the full structure of the phenomenon. 
+Wireless sensor networks offer a different kind of instrument,one that acts more like a macroscope, 
+where dense measurements over a large physical volume allow us to see interactions that were previously invisible, 
+in the same spirit that microscopes and telescopes expanded what humans could observe.
+
+This work targets that big-picture gap by deploying a sensor-network macroscope around a 
+70-meter coastal redwood, creating a sustained, high-resolution view of canopy microclimate. 
+Specifically, the network recorded 44 days of data at a density of every 5 minutes in time and every ~2 meters in 
+vertical space, enabling analysis of both temporal dynamics and spatial gradients rather than isolated snapshots. Each node 
+functions as a micro-scale weather station that measures air temperature, relative humidity, and photosynthetically 
+active radiation (PAR), capturing how energy (light) and atmospheric state (temperature/humidity) co-vary through the canopy.
+
+The data are collected through a real field deployment, not a controlled lab demonstration, 
+which is exactly why the dataset is valuable, and also why it is challenging. Sampling at high 
+frequency and density produces a very large dataset, but field conditions introduce missingness and 
+yield limitations (the deployment could have produced ~1.7 million readings, but the realized dataset is 
+lower due to real-world constraints). In addition, some measurements, especially PAR, are sensitive 
+to sensor orientation and local shading, meaning apparent “noise” can reflect deterministic canopy, 
+sun geometry rather than random error. Despite these limitations, the key advantage remains: this kind of 
+macroscope turns microclimate from a sparse set of point measurements into a spatiotemporal field, making it 
+possible to study gradients, variability, and canopy-scale structure in a way that conventional instrumentation 
+rarely supports. 
+
+## 2. Data Overview and Collection
+
+The dataset comes from a real field deployment of a wireless sensor network on and around a ~70 m coastal redwood tree. 
+The idea is simple: instead of placing a few instruments at a few convenient heights, the researchers installed many small 
+“micro-weather stations” distributed vertically through the canopy, roughly every ~2m,and then recorded 
+measurements repeatedly over time for 44 days, sampling about every 5 minutes. Each sensor node has a unique ID and a 
+known position in the canopy. The location file explicitly documents where nodes sit by reporting height (m) and 
+whether the node is on the edge vs interior of the tree, plus directional/offset information. At a high level, 
+you can think of the raw data tables (e.g., sonoma-data-*.csv) as a long “logbook” where each row is one sensor 
+reading from one node at one time, with (i) the environmental measurements and (ii) a few network/system fields 
+that describe how the reading traveled through the network.
+
+The variables we use in the second phase are basically the fingerprints of canopy microclimate, 
+captured repeatedly at many heights. Each record ties a time stamp to a specific sensor node (node ID), 
+and that node is linked to a physical position in the tree (most importantly height, and often whether 
+it sits closer to the edge vs interior of the canopy). The environmental signals themselves are air temperature, 
+relative humidity, and light availability through photosynthetically active radiation (PAR), with two PAR channels 
+that behave like “what comes in” versus “what bounces back,” which is exactly where canopy structure starts showing up 
+in the data. I care about these variables as a set because they represent one coupled system: light is the energy input, 
+temperature is one of the immediate responses, and humidity reflects the moisture state and transport. When you 
+look at them together across height and time, you stop seeing isolated readings and start seeing the canopy acting 
+like a living, layered environment with its own daily rhythm and vertical gradients.
+
+What makes this dataset uniquely suited to the scientific question is not a single fancy variable, it’s 
+the measurement design. The network is dense in space (many nodes distributed through the canopy at 
+fine vertical spacing) and dense in time (measurements repeated over weeks at a regular cadence), 
+so the data behaves less like “a few weather stations” and more like a spatiotemporal field. 
+That is exactly what you need if the question is about patterns, how gradients form, how the canopy 
+“stratifies,” and how conditions differ between lower and upper canopy during the same event/day. 
+At the same time, the real-world nature of the deployment is also the main limitation: missingness 
+and uneven yield are part of the truth here, and some variability (especially in PAR, and particularly 
+the reflected component) can be driven by geometry, shading, and sensor orientation rather than purely 
+atmospheric change. Add to that the fact that this is a deep case study of one site/tree, and the right 
+way to interpret results is: strong evidence about mechanisms and structure in this canopy, while 
+being careful not to over-generalize beyond what this deployment can support.
+
+```{python}
+# Load raw datasets
+redwood_net, redwood_log, mote_locs, dates = load_lab1_data()
+
+# Quick glance
+redwood_net.head()
+```
+
+## 3. Data Cleaning
+
+TODO: Write a short paragraph describing the issues you found and the cleaning decisions you made.
+Be explicit and reproducible: what you changed and why.
+
+```{python}
+# Apply cleaning functions
+net = clean_redwood_data(redwood_net)
+log = clean_redwood_data(redwood_log)
+mote = clean_mote_location_data(mote_locs)
+dates_clean = clean_dates_data(dates)
+
+net[["result_time", "result_time_dt"]].head()
+```
+
+### 3.1 Basic checks (missingness, ranges)
+
+```{python}
+def missingness(df, cols):
+    return (df[cols].isna().mean().sort_values(ascending=False)
+            .rename("missing_fraction")
+            .to_frame())
+
+cols = ["voltage","depth","humidity","humid_temp","hamatop","hamabot","result_time_dt"]
+display(missingness(net, cols).style.format({"missing_fraction":"{:.3f}"}))
+display(missingness(log, cols).style.format({"missing_fraction":"{:.3f}"}))
+```
+
+```{python}
+# Range checks (edit/add as you learn more about expected physical ranges)
+summary_cols = ["voltage","depth","humidity","humid_temp","hamatop","hamabot"]
+net[summary_cols].describe(percentiles=[0.01,0.05,0.5,0.95,0.99])
+```
+
+## 4. Exploratory Data Analysis
+
+You need **two findings**, each with a publication-quality plot, caption, and interpretation.
+
+### 4.1 Finding 1 (choose a theme)
+
+TODO: Title of Finding 1
+
+```{python}
+# TODO: Choose ONE dataset to start (net or log)
+df = net.copy()
+
+# Example Finding 1: Diurnal incident PAR by depth bins
+df1 = df.dropna(subset=["result_time_dt","hamatop","depth"]).copy()
+df1["hour"] = df1["result_time_dt"].dt.hour
+
+# Adjust bins after you inspect df1["depth"].describe()
+df1["depth_bin"] = pd.cut(df1["depth"], bins=4)
+
+summary = (df1.groupby(["hour","depth_bin"])["hamatop"]
+             .median()
+             .reset_index())
+
+fig, ax = plt.subplots()
+for b, g in summary.groupby("depth_bin"):
+    ax.plot(g["hour"], g["hamatop"], marker="o", linewidth=2, label=str(b))
+
+ax.set_xlabel("Hour of day")
+ax.set_ylabel("Incident PAR (hamatop)")
+ax.set_title("Diurnal incident PAR by depth bin (median)")
+ax.legend(title="Depth bin", fontsize=8)
+plt.tight_layout()
+plt.show()
+```
+
+**Figure 1.** TODO: Caption (what is plotted, which subset, what the take-away is).
+
+**Interpretation.** TODO: 2–6 sentences (domain-grounded).
+
+### 4.2 Finding 2 (choose a different theme)
+
+TODO: Title of Finding 2
+
+```{python}
+# Example Finding 2: Humidity vs temperature (day vs night)
+df2 = df.dropna(subset=["result_time_dt","humidity","humid_temp"]).copy()
+df2["hour"] = df2["result_time_dt"].dt.hour
+df2["day_night"] = np.where((df2["hour"] >= 7) & (df2["hour"] <= 19), "Day", "Night")
+
+fig, ax = plt.subplots()
+for label, g in df2.groupby("day_night"):
+    ax.scatter(g["humid_temp"], g["humidity"], s=10, alpha=0.15, label=label)
+
+ax.set_xlabel("Humidity sensor temperature (humid_temp)")
+ax.set_ylabel("Relative humidity (%)")
+ax.set_title("Humidity vs temperature: Day vs Night")
+ax.legend()
+plt.tight_layout()
+plt.show()
+```
+
+**Figure 2.** TODO: Caption.
+
+**Interpretation.** TODO: 2–6 sentences.
+
+## 5. References
+
+TODO: Add references you used (including Tolle et al., 2005 and anything else you cite).
