@@ -59,19 +59,52 @@ def load_redwood_data(path='data', source='all'):
     return redwood_data
 
 
-def load_mote_location_data(path='data'):
-    ''' 
-    Load the mote location data
+def load_mote_location_data(path='data', fname='mote-location-data.txt'):
+    """
+    Load mote locations from the provided text file.
 
-    Parameters
-    ----------
-    path : str
-        The path to the data directory
+    Returns a DataFrame with columns:
+    nodeid, height_m, direction, dist_m, tree_pos (edge/interior)
+    """
+    fpath = oj(path, fname)
 
-    Returns
-    -------
-    df : pd.DataFrame
-        Dataframe containing the mote location data
-    '''
-    # TODO: LOAD MOTE LOCATION DATA
-    return
+    # The file can contain a header line and sometimes stray lines;
+    # parse robustly by reading lines and keeping only valid 5-field rows.
+    rows = []
+    with open(fpath, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            parts = line.split()
+            # keep only lines like: ID Height Direc Dist Tree
+            if len(parts) != 5:
+                continue
+            if parts[0].lower() == "id":
+                continue
+            try:
+                nodeid = int(parts[0])
+                height = float(parts[1])
+                direction = parts[2]
+                dist = float(parts[3])
+                tree_pos = parts[4]
+            except ValueError:
+                continue
+            rows.append((nodeid, height, direction, dist, tree_pos))
+
+    mote = pd.DataFrame(rows, columns=["nodeid", "height_m", "direction", "dist_m", "tree_pos"])
+    return mote
+
+
+def load_lab1_data(path='data', source='net'):
+    """
+    Convenience wrapper used by the template notebook.
+
+    Returns:
+    redwood_net, redwood_log, mote_locs, dates
+    """
+    dates = load_dates_data(path=path)
+    redwood_net = load_redwood_data(path=path, source='net')
+    redwood_log = load_redwood_data(path=path, source='log')
+    mote_locs = load_mote_location_data(path=path)
+    return redwood_net, redwood_log, mote_locs, dates
