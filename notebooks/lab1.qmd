@@ -1,0 +1,506 @@
+---
+title: "Lab 1: Redwood Trees"
+format:
+  html:
+    toc: true
+    number-sections: true
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+```{python}
+# Core imports
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+
+# Course-provided helpers (expected in lab1/python/)
+from python.load import load_lab1_data
+from python.clean import clean_redwood_data, clean_mote_location_data, clean_dates_data
+```
+
+
+## 1. Introduction
+
+In many environmental systems, the “truth” is not just a single number at a single point, it is a pattern that evolves 
+across space and time. Forest canopies are a perfect example: temperature, humidity, and light can shift rapidly within 
+minutes, and those changes are not uniform from the ground to the top of a tree. The problem is that our usual measurement 
+tools often behave like flashlights: they illuminate a few points, but they do not reveal the full structure of the phenomenon. 
+Wireless sensor networks offer a different kind of instrument,one that acts more like a macroscope, 
+where dense measurements over a large physical volume allow us to see interactions that were previously invisible, 
+in the same spirit that microscopes and telescopes expanded what humans could observe.
+
+This work targets that big-picture gap by deploying a sensor-network macroscope around a 
+70-meter coastal redwood, creating a sustained, high-resolution view of canopy microclimate. 
+Specifically, the network recorded 44 days of data at a density of every 5 minutes in time and every ~2 meters in 
+vertical space, enabling analysis of both temporal dynamics and spatial gradients rather than isolated snapshots. Each node 
+functions as a micro-scale weather station that measures air temperature, relative humidity, and photosynthetically 
+active radiation (PAR), capturing how energy (light) and atmospheric state (temperature/humidity) co-vary through the canopy.
+
+The data are collected through a real field deployment, not a controlled lab demonstration, 
+which is exactly why the dataset is valuable, and also why it is challenging. Sampling at high 
+frequency and density produces a very large dataset, but field conditions introduce missingness and 
+yield limitations (the deployment could have produced ~1.7 million readings, but the realized dataset is 
+lower due to real-world constraints). In addition, some measurements, especially PAR, are sensitive 
+to sensor orientation and local shading, meaning apparent “noise” can reflect deterministic canopy, 
+sun geometry rather than random error. Despite these limitations, the key advantage remains: this kind of 
+macroscope turns microclimate from a sparse set of point measurements into a spatiotemporal field, making it 
+possible to study gradients, variability, and canopy-scale structure in a way that conventional instrumentation 
+rarely supports. 
+
+## 2. Data Overview and Collection
+
+The dataset comes from a real field deployment of a wireless sensor network on and around a ~70 m coastal redwood tree. 
+The idea is simple: instead of placing a few instruments at a few convenient heights, the researchers installed many small 
+“micro-weather stations” distributed vertically through the canopy, roughly every ~2m,and then recorded 
+measurements repeatedly over time for 44 days, sampling about every 5 minutes. Each sensor node has a unique ID and a 
+known position in the canopy. The location file explicitly documents where nodes sit by reporting height (m) and 
+whether the node is on the edge vs interior of the tree, plus directional/offset information. At a high level, 
+you can think of the raw data tables (e.g., sonoma-data-*.csv) as a long “logbook” where each row is one sensor 
+reading from one node at one time, with (i) the environmental measurements and (ii) a few network/system fields 
+that describe how the reading traveled through the network.
+
+The variables we use in the second phase are basically the fingerprints of canopy microclimate, 
+captured repeatedly at many heights. Each record ties a time stamp to a specific sensor node (node ID), 
+and that node is linked to a physical position in the tree (most importantly height, and often whether 
+it sits closer to the edge vs interior of the canopy). The environmental signals themselves are air temperature, 
+relative humidity, and light availability through photosynthetically active radiation (PAR), with two PAR channels 
+that behave like “what comes in” versus “what bounces back,” which is exactly where canopy structure starts showing up 
+in the data. I care about these variables as a set because they represent one coupled system: light is the energy input, 
+temperature is one of the immediate responses, and humidity reflects the moisture state and transport. When you 
+look at them together across height and time, you stop seeing isolated readings and start seeing the canopy acting 
+like a living, layered environment with its own daily rhythm and vertical gradients.
+
+What makes this dataset uniquely suited to the scientific question is not a single fancy variable, it’s 
+the measurement design. The network is dense in space (many nodes distributed through the canopy at 
+fine vertical spacing) and dense in time (measurements repeated over weeks at a regular cadence), 
+so the data behaves less like “a few weather stations” and more like a spatiotemporal field. 
+That is exactly what you need if the question is about patterns, how gradients form, how the canopy 
+“stratifies,” and how conditions differ between lower and upper canopy during the same event/day. 
+At the same time, the real-world nature of the deployment is also the main limitation: missingness 
+and uneven yield are part of the truth here, and some variability (especially in PAR, and particularly 
+the reflected component) can be driven by geometry, shading, and sensor orientation rather than purely 
+atmospheric change. Add to that the fact that this is a deep case study of one site/tree, and the right 
+way to interpret results is: strong evidence about mechanisms and structure in this canopy, while 
+being careful not to over-generalize beyond what this deployment can support.
+
+```{python}
+from pathlib import Path
+import re
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+
+# Journal-style defaults (simple and print-friendly)
+plt.rcParams.update({
+    "figure.dpi": 150,
+    "savefig.dpi": 300,
+    "font.size": 11,
+    "axes.labelsize": 11,
+    "axes.titlesize": 12,
+    "xtick.labelsize": 10,
+    "ytick.labelsize": 10,
+    "axes.spines.top": False,
+    "axes.spines.right": False,
+})
+
+# Find the project root by walking upward until we see a `data/` folder
+def find_project_root(marker="data"):
+    p = Path.cwd().resolve()
+    for parent in [p] + list(p.parents):
+        if (parent / marker).exists():
+            return parent
+    raise FileNotFoundError("Could not find a folder named 'data'. Place the data in a folder called 'data/' next to this QMD.")
+
+PROJECT_DIR = find_project_root("data")
+DATA_DIR = PROJECT_DIR / "data"
+```
+
+```{python #load-data}
+#| echo: true
+
+# Load raw datasets
+redwood_net = pd.read_csv(DATA_DIR / "sonoma-data-net.csv")
+redwood_log = pd.read_csv(DATA_DIR / "sonoma-data-log.csv")
+
+# Mote metadata (height + edge/interior, etc.)
+mote_locs = pd.read_csv(DATA_DIR / "mote-location-data.txt", sep=r"\s+", engine="python")
+
+# Variable key (helps interpret columns, especially PAR and network fields)
+var_key = (DATA_DIR / "variable_key.txt").read_text(encoding="utf-8")
+
+# Epoch -> datetime mapping (this becomes our primary "analysis clock")
+epoch_nums = list(map(int, (DATA_DIR / "sonoma-dates-epochNums.txt").read_text().strip().split()))
+raw = (DATA_DIR / "sonoma-dates-epochDates.txt").read_text()
+epoch_dates = re.findall(r"'([^']+)'", raw)
+
+dates_map = pd.DataFrame({
+    "epoch": epoch_nums,
+    "epoch_time": pd.to_datetime(epoch_dates, format="%a %b %d %H:%M:%S %Y")
+})
+
+# Clean column names (some CSV headers have leading spaces)
+for _df in (redwood_net, redwood_log):
+    _df.columns = _df.columns.str.strip()
+
+redwood_net.head()
+```
+## 3. Data quality notes (Q9)
+
+Even before doing any modeling, it’s clear this dataset is a mix of real canopy measurements and sensor-network behavior. The main sensor variables (temperature, humidity, and the two PAR channels) often appear or disappear together, which suggests the missingness is frequently caused by records not being delivered/recorded rather than one variable failing by itself. There are also a few obvious “this can’t be right” values—humidity occasionally falls outside \([0,100]\) and temperature can jump to extreme levels—which raises the question of whether we are seeing true rare events or sensor glitches. One small but important oddity is in the light measurements: `hamatop` is meant to represent incident PAR and `hamabot` reflected PAR, yet we sometimes see `hamabot > hamatop`. That may happen due to noise or canopy geometry, but it’s worth naming because it can distort summaries if we ignore it.
+
+Another theme is that the dataset mixes environmental time with system time. The `epoch` index maps to a clean, regular sampling schedule using the provided epoch files, while `result_time` behaves more like the time a reading was logged/received, so treating them as the same would blur the daily-cycle story. Also, some columns are not physical measurements at all—they describe routing in the network (like `parent` and `depth`), and they include code-like values (e.g., 65535 or 255) that effectively mean “unknown.” Put together, these issues don’t invalidate the dataset; they just mean we need to be explicit about what is environmental signal versus instrumentation/network footprint when we summarize and interpret results.
+
+```{python #q9-duplicates}
+
+# -------------------------
+# Q9: Data oddities / issues
+# -------------------------
+
+net = redwood_net.copy()
+log = redwood_log.copy()
+
+# (1) Duplicates: same sensor reporting the same epoch more than once
+dup_net = net.duplicated(subset=["epoch", "nodeid"]).sum()
+dup_log = log.duplicated(subset=["epoch", "nodeid"]).sum()
+dup_net, dup_log
+```
+```{python #q9-missingness}
+
+# (2) Missingness: which variables drop out most often?
+core_cols = ["voltage","depth","humidity","humid_temp","hamatop","hamabot","parent"]
+
+missing_net = (net[core_cols].isna().mean().sort_values(ascending=False) * 100).to_frame("missing_%")
+missing_log = (log[core_cols].isna().mean().sort_values(ascending=False) * 100).to_frame("missing_%")
+
+missing_net, missing_log
+```
+```{python #q9-range-checks}
+
+# (3) Value-level oddities: simple range checks (counts)
+def range_flags(df):
+    flags = pd.Series({
+        "humidity < 0": int((df["humidity"] < 0).sum()),
+        "humidity > 100": int((df["humidity"] > 100).sum()),
+        "temp < -20C": int((df["humid_temp"] < -20).sum()),
+        "temp > 60C": int((df["humid_temp"] > 60).sum()),
+        "incident PAR < 0": int((df["hamatop"] < 0).sum()),
+        "reflected PAR < 0": int((df["hamabot"] < 0).sum()),
+        "reflected > incident": int((df["hamabot"] > df["hamatop"]).sum()),
+    })
+    return flags.sort_values(ascending=False)
+
+range_flags(net), range_flags(log)
+```
+```{python #q9-sentinels}
+
+# (4) Code-like sentinel values in network fields (treat these as "unknown", not physical quantities)
+sentinel_net = pd.Series({
+    "parent == 65535": int((net["parent"] == 65535).sum()),
+    "depth == 255": int((net["depth"] == 255).sum()),
+})
+sentinel_log = pd.Series({
+    "parent == 65535": int((log["parent"] == 65535).sum()),
+    "depth == 255": int((log["depth"] == 255).sum()),
+})
+sentinel_net, sentinel_log
+```
+## 4. Data cleaning (Q10)
+
+I generally start by reminding myself that this is field sensor network data: missingness and odd values are not “mistakes to erase,” they are part of how the system behaves. So my goal was to keep the deployment’s character, but remove values that are clearly non-physical or clearly code-like so summaries reflect microclimate patterns rather than logging artifacts.
+
+**Step 1:** I standardized column names and merged the epoch-to-datetime lookup so every record has a consistent timestamp (`epoch_time`) on a regular sampling grid. I also parsed `result_time`, but treated it as a logging/receipt timestamp rather than the main analysis clock.  
+**Step 2:** I removed exact duplicates so each sensor contributes at most one record per `(epoch, nodeid)`.  
+**Step 3:** I replaced sentinel-style codes in network metadata (e.g., parent IDs and depth values that behave like “unknown/unset”) with missing values (NaN).  
+**Step 4:** I applied simple physical plausibility checks by converting clearly impossible values to NaN—humidity outside \([0,100]\), negative PAR values, and extremely unrealistic temperatures—without dropping the entire row, so other variables in the same record remain usable.  
+**Step 5:** I handled outliers conservatively using context: I flagged low-voltage periods and only removed the most extreme temperature spikes when voltage was low, since those spikes are more likely instrumentation artifacts than real canopy physics. For PAR, I kept an inversion flag (`hamabot > hamatop`) rather than automatically deleting those points.
+
+I cleaned the data this way because it keeps the workflow transparent and reproducible while avoiding aggressive filtering that could erase real microclimate variability. The plots below provide a simple justification: the raw distribution contains rare extreme spikes, and those spikes concentrate in low-voltage periods, which supports treating them as artifacts rather than signal.
+
+```{python #q10-clean}
+
+# -------------------------
+# Q10: Cleaning (simple + reproducible)
+# -------------------------
+
+# Step 1: attach epoch_time (regular sampling grid). Keep result_time too, but use epoch_time for analysis.
+net1 = net.merge(dates_map[["epoch","epoch_time"]], on="epoch", how="left").copy()
+log1 = log.merge(dates_map[["epoch","epoch_time"]], on="epoch", how="left").copy()
+net1["result_time_parsed"] = pd.to_datetime(net1["result_time"], errors="coerce")
+log1["result_time_parsed"] = pd.to_datetime(log1["result_time"], errors="coerce")
+
+# Step 2: drop exact duplicates (one record per epoch per node)
+net2 = net1.drop_duplicates(subset=["epoch","nodeid"]).copy()
+log2 = log1.drop_duplicates(subset=["epoch","nodeid"]).copy()
+
+# Step 3: replace sentinel codes with missing values (NaN)
+for df_ in (net2, log2):
+    df_.loc[df_["parent"] == 65535, "parent"] = np.nan
+    df_.loc[df_["depth"] == 255, "depth"] = np.nan
+    df_.loc[df_["nodeid"] == 65535, "nodeid"] = np.nan
+
+# Step 4: simple physical plausibility rules (convert impossible values to NaN, keep the row)
+for df_ in (net2, log2):
+    df_.loc[(df_["humidity"] < 0) | (df_["humidity"] > 100), "humidity"] = np.nan
+    df_.loc[(df_["humid_temp"] < -30) | (df_["humid_temp"] > 70), "humid_temp"] = np.nan
+    df_.loc[df_["hamatop"] < 0, "hamatop"] = np.nan
+    df_.loc[df_["hamabot"] < 0, "hamabot"] = np.nan
+
+    # Helpful flags (we keep them as flags, not automatic deletions)
+    df_["low_voltage_flag"] = df_["voltage"] < 2.4
+    df_["par_inversion_flag"] = df_["hamabot"] > df_["hamatop"]
+
+# Step 5: conservative voltage-aware outlier handling (only target extreme temp spikes under low voltage)
+df = net2.copy()  # main analysis table
+
+normal = df.loc[~df["low_voltage_flag"] & df["humid_temp"].notna(), "humid_temp"]
+lo, hi = normal.quantile(0.001), normal.quantile(0.999)
+
+mask = df["low_voltage_flag"] & ((df["humid_temp"] < lo) | (df["humid_temp"] > hi))
+df.loc[mask, "humid_temp"] = np.nan
+
+int(mask.sum())
+```
+```{python #q10-clean-plots}
+
+# Cleaning justification (journal-style plots)
+
+# (i) Temperature distribution: raw vs cleaned
+raw_t = net1["humid_temp"].dropna()
+cln_t = df["humid_temp"].dropna()
+
+bins = np.linspace(min(raw_t.min(), cln_t.min()), max(raw_t.max(), cln_t.max()), 70)
+
+fig, ax = plt.subplots(figsize=(4.8, 3.2))
+ax.hist(raw_t, bins=bins, density=True, histtype="step", linewidth=1.4, label="Raw")
+ax.hist(cln_t, bins=bins, density=True, histtype="step", linewidth=1.4, label="Cleaned")
+ax.set_xlabel("Air Temperature (°C)")
+ax.set_ylabel("Density")
+ax.legend(frameon=False, loc="best")
+fig.tight_layout()
+plt.show()
+
+# (ii) Temperature vs voltage: extreme spikes concentrate in low-voltage regime
+tmp = net1.copy()
+tmp["low_voltage_flag"] = tmp["voltage"] < 2.4
+
+x = tmp["voltage"]
+y = tmp["humid_temp"]
+
+fig, ax = plt.subplots(figsize=(4.8, 3.4))
+m1 = ~tmp["low_voltage_flag"] & x.notna() & y.notna()
+m2 =  tmp["low_voltage_flag"] & x.notna() & y.notna()
+ax.scatter(x[m1], y[m1], s=8, alpha=0.25, marker="o", label="Voltage ≥ 2.4V")
+ax.scatter(x[m2], y[m2], s=14, alpha=0.55, marker="x", label="Voltage < 2.4V")
+ax.set_xlabel("Battery Voltage (V)")
+ax.set_ylabel("Air Temperature (°C)")
+ax.legend(frameon=False, loc="best")
+fig.tight_layout()
+plt.show()
+```
+```{python #merge-mote}
+
+# Attach mote metadata (height and canopy position) for spatial EDA
+mote = mote_locs.copy()
+mote.columns = mote.columns.str.strip()
+
+# mote-location-data.txt uses "ID" for node id
+mote = mote.rename(columns={"ID":"nodeid"})
+mote["nodeid"] = pd.to_numeric(mote["nodeid"], errors="coerce")
+
+# Standardize labels
+if "Tree" in mote.columns:
+    mote = mote.rename(columns={"Tree":"tree_pos"})
+mote["tree_pos"] = mote["tree_pos"].astype(str).str.strip().str.lower()
+
+# Merge
+df = df.merge(mote, on="nodeid", how="left")
+df[["nodeid","Height","tree_pos","epoch_time","humidity","humid_temp"]].head()
+```
+## 5. Exploratory Data Analysis
+
+### General EDA
+
+After cleaning the raw sensor tables (removing obvious impossible values and handling sentinel/network codes), I started EDA by asking three simple questions: (1) Do we have stable data coverage over time? (2) What do the basic distributions of the main variables look like? (3) Do the measurements show the expected physical patterns in time and space?  
+To answer these, I first plotted how many records arrive per hour (coverage). Then I looked at distributions of the main variables (temperature, humidity, and PAR). Finally, I summarized the system using diurnal median curves and simple height-binned gradients, and I used a humidity–temperature scatter (split by height band) to see whether different canopy layers behave like different regimes.
+
+```{python #general-eda}
+
+# Coverage over time (records per hour)
+tmp = df.dropna(subset=["epoch_time"]).copy()
+counts = tmp.groupby(pd.Grouper(key="epoch_time", freq="1H")).size()
+
+fig, ax = plt.subplots(figsize=(7.2, 2.8))
+ax.plot(counts.index, counts.values, linewidth=1.2)
+ax.set_xlabel("Time")
+ax.set_ylabel("Number of records per hour")
+ax.set_title("Data Coverage Over Time")
+fig.tight_layout()
+plt.show()
+
+# Distributions (core variables)
+vars_core = ["humid_temp", "humidity", "hamatop", "hamabot"]
+
+fig, axes = plt.subplots(2, 2, figsize=(9.2, 6.0))
+axes = axes.ravel()
+for ax, v in zip(axes, vars_core):
+    x = df[v].dropna()
+    ax.hist(x, bins=60, histtype="step", linewidth=1.4)
+    ax.set_title(v.replace("_", " ").title())
+    ax.set_xlabel("Value")
+    ax.set_ylabel("Count")
+
+fig.suptitle("Distributions of Core Variables (Cleaned)", y=1.02)
+fig.tight_layout()
+plt.show()
+
+# Diurnal median patterns
+tmp = df.dropna(subset=["epoch_time", "humid_temp", "humidity"]).copy()
+tmp["hour"] = tmp["epoch_time"].dt.hour + tmp["epoch_time"].dt.minute/60
+hourly = tmp.groupby("hour")[["humid_temp", "humidity"]].median().reset_index()
+
+fig, ax = plt.subplots(figsize=(7.2, 3.0))
+ax.plot(hourly["hour"], hourly["humid_temp"], linewidth=1.6)
+ax.set_xlabel("Local Time of Day (hours)")
+ax.set_ylabel("Median Temperature (°C)")
+ax.set_xlim(0, 24)
+ax.set_xticks(range(0, 25, 3))
+ax.set_title("Diurnal Pattern: Temperature (Median Across Sensors)")
+fig.tight_layout()
+plt.show()
+
+fig, ax = plt.subplots(figsize=(7.2, 3.0))
+ax.plot(hourly["hour"], hourly["humidity"], linewidth=1.6)
+ax.set_xlabel("Local Time of Day (hours)")
+ax.set_ylabel("Median Relative Humidity (%)")
+ax.set_xlim(0, 24)
+ax.set_xticks(range(0, 25, 3))
+ax.set_title("Diurnal Pattern: Humidity (Median Across Sensors)")
+fig.tight_layout()
+plt.show()
+
+# Simple height gradients (median in ~2m bins)
+tmp = df.dropna(subset=["Height", "humid_temp", "humidity"]).copy()
+tmp = tmp.rename(columns={"Height":"height_m"})
+bin_edges = np.arange(0, np.ceil(tmp["height_m"].max()) + 2, 2.0)
+tmp["hbin"] = pd.cut(tmp["height_m"], bin_edges, include_lowest=True)
+h_summary = tmp.groupby("hbin")[["humid_temp", "humidity"]].median()
+h_center = np.array([iv.mid for iv in h_summary.index])
+
+fig, ax = plt.subplots(figsize=(4.8, 3.4))
+ax.plot(h_center, h_summary["humid_temp"], linewidth=1.6)
+ax.set_xlabel("Height in Canopy (m)")
+ax.set_ylabel("Median Temperature (°C)")
+ax.set_title("Vertical Gradient: Temperature vs Height")
+fig.tight_layout()
+plt.show()
+
+fig, ax = plt.subplots(figsize=(4.8, 3.4))
+ax.plot(h_center, h_summary["humidity"], linewidth=1.6)
+ax.set_xlabel("Height in Canopy (m)")
+ax.set_ylabel("Median Relative Humidity (%)")
+ax.set_title("Vertical Gradient: Humidity vs Height")
+fig.tight_layout()
+plt.show()
+
+# Temperature vs Humidity (by height band)
+tmp2 = df.dropna(subset=["humid_temp", "humidity", "Height"]).copy()
+tmp2 = tmp2.rename(columns={"Height":"height_m"})
+tmp2["height_band"] = pd.cut(tmp2["height_m"], [-0.1, 20, 40, 80], labels=["Lower","Middle","Upper"])
+tmp2 = tmp2.sample(min(len(tmp2), 60000), random_state=0)
+
+fig, ax = plt.subplots(figsize=(5.2, 4.0))
+for band in ["Lower","Middle","Upper"]:
+    s = tmp2[tmp2["height_band"] == band]
+    ax.scatter(s["humid_temp"], s["humidity"], s=6, alpha=0.12, label=str(band))
+ax.set_xlabel("Air Temperature (°C)")
+ax.set_ylabel("Relative Humidity (%)")
+ax.set_title("Temperature vs Humidity by Height Band")
+ax.legend(frameon=False)
+fig.tight_layout()
+plt.show()
+```
+### Deeper EDA: daily stratification heatmap
+
+I took the cleaned temperature readings, subtracted each sensor’s own median temperature (so every sensor is compared to its “typical” level), then grouped the data by time of day (0–24 hours) and canopy height bins and plotted the median anomaly as a heatmap. In the plot, blue means cooler-than-usual for that height/sensor group and red means warmer-than-usual. What we see is a clear daily cycle: temperatures are generally below typical overnight/early morning, then become above typical from late morning into the afternoon, and cool back down in the evening. Across height, the pattern is broadly consistent, but some height ranges show stronger warming than others, and blank/patchy areas indicate missing data or fewer sensors at those heights/times.
+
+```{python #deep-eda-heatmap}
+
+eda = df.copy()
+eda = eda.rename(columns={"Height":"height_m"})
+eda = eda.dropna(subset=["epoch_time", "nodeid", "height_m", "humid_temp"]).copy()
+
+# Time of day
+eda["hour"] = eda["epoch_time"].dt.hour + eda["epoch_time"].dt.minute/60
+
+# Temperature anomaly per node
+node_median = eda.groupby("nodeid")["humid_temp"].median()
+eda["temp_anom"] = eda["humid_temp"] - eda["nodeid"].map(node_median)
+
+# Height bins (~2m)
+bin_edges = np.arange(0, np.ceil(eda["height_m"].max()) + 2, 2.0)
+eda["hbin"] = pd.cut(eda["height_m"], bins=bin_edges, include_lowest=True)
+
+# Median anomaly by (height bin, hour)
+heat = eda.pivot_table(index="hbin", columns="hour", values="temp_anom", aggfunc="median")
+h_centers = np.array([iv.mid for iv in heat.index])
+heat = heat.reindex(sorted(heat.columns), axis=1)
+
+hours = heat.columns.values
+Z = heat.values
+
+fig, ax = plt.subplots(figsize=(7.2, 3.8))
+im = ax.imshow(
+    Z,
+    aspect="auto",
+    origin="lower",
+    extent=[hours.min(), hours.max(), h_centers.min(), h_centers.max()],
+    cmap="coolwarm"
+)
+cbar = fig.colorbar(im, ax=ax, pad=0.02)
+cbar.set_label("Temperature Anomaly (°C)\n(relative to each node’s median)")
+
+ax.set_xlabel("Local Time of Day (hours)")
+ax.set_ylabel("Height in Canopy (m)")
+ax.set_title("Daily Canopy Stratification: Temperature Anomaly Across Height and Time")
+
+ax.set_xticks(np.arange(0, 24.1, 3))
+ax.set_xlim(0, 24)
+
+fig.tight_layout()
+plt.show()
+```
+### Finding 2: Humidity vs temperature differs between day and night
+
+This plot asks a simple question: **does the temperature–humidity relationship look the same during the day and at night?**  
+Even without modeling, separating the points into day vs night shows how the canopy shifts between regimes: daytime conditions tend to cluster at higher temperatures and lower relative humidity (warming and drying), while nighttime conditions move toward cooler temperatures and higher relative humidity. This is scientifically interesting because it reflects the basic coupling between canopy energy input (solar heating) and moisture state, and it provides a clean baseline “expected behavior” that later analyses (e.g., height/edge effects) can build on.
+
+```{python #finding2-day-night}
+
+df2 = df.dropna(subset=["epoch_time","humidity","humid_temp"]).copy()
+df2["hour"] = df2["epoch_time"].dt.hour
+df2["day_night"] = np.where((df2["hour"] >= 7) & (df2["hour"] <= 19), "Day", "Night")
+
+# light downsample for plot clarity
+df2p = df2.sample(min(len(df2), 60000), random_state=0)
+
+fig, ax = plt.subplots(figsize=(5.2, 4.0))
+for label, g in df2p.groupby("day_night"):
+    ax.scatter(g["humid_temp"], g["humidity"], s=10, alpha=0.15, label=label)
+
+ax.set_xlabel("Air Temperature (°C)")
+ax.set_ylabel("Relative Humidity (%)")
+ax.set_title("Humidity vs Temperature: Day vs Night")
+ax.legend(frameon=False, loc="best")
+fig.tight_layout()
+plt.show()
+```
+## AI assistance statement
+
+I used an AI tool to help debug and improve parts of my Python workflow (especially data loading, cleaning checks, and polishing figures). I verified the outputs, made the final choices about cleaning and visual design, and wrote the interpretation based on my understanding of the dataset and the domain context.
+
+## 6. References
+
+Tolle, G., Polastre, J., Szewczyk, R., Culler, D., Turner, N., Tu, K., Burgess, S., Dawson, T., Buonadonna, P., Gay, D., & Hong, W. (2005). A macroscope in the redwoods. *Proceedings of the 3rd international conference on Embedded networked sensor systems (SenSys '05).* 
