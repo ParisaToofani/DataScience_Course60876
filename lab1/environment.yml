@@ -1,11 +1,12 @@
-name: dsip_lab1
+name: dsip
 channels:
-  - conda-forge
   - defaults
 dependencies:
   - numpy
   - pandas
   - statsmodels
-  - conda-lock
+  - matplotlib
+  - jupyter
   - jupyterlab
-prefix: /opt/anaconda3/envs/dsip_lab1
+  - conda-lock
+prefix: C:\anaconda3\envs\dsip
