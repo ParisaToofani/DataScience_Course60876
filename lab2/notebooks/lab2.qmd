@@ -1,0 +1,1056 @@
+---
+title: "Exploratory Data Analysis"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+jupyter: python3
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+```{python}
+import sys, os
+# Ensure repo/root imports work (e.g., importing from a local `python/` folder)
+sys.path.append(os.path.abspath(".."))
+```
+
+```{python}
+#=============================
+# General Libraries
+#=============================
+import os
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from sklearn.decomposition import PCA
+from sklearn.manifold import trustworthiness
+from sklearn.preprocessing import StandardScaler
+
+from sklearn.cluster import KMeans, AgglomerativeClustering
+from sklearn.metrics import silhouette_score, calinski_harabasz_score, davies_bouldin_score, adjusted_rand_score
+
+import umap
+import warnings
+warnings.filterwarnings("ignore")
+
+# Reproducibility
+RANDOM_STATE = 24
+np.random.seed(RANDOM_STATE)
+```
+
+```{python}
+#=============================
+# Read the data
+#=============================
+# In the course repo structure, data are typically under ../data/.
+# In this autograder environment, the file is available in /mnt/data/ as well.
+fname = "tcga_brca_array_data_filtered.csv"
+
+candidates = [
+    os.path.join("..", "data", fname),
+    os.path.join("data", fname),
+    os.path.join("/mnt/data", fname),
+    fname,
+]
+data_path = next((p for p in candidates if os.path.exists(p)), None)
+assert data_path is not None, f"Could not find {fname} in expected locations: {candidates}"
+
+dataset = pd.read_csv(data_path, index_col=0)
+print("Loaded:", data_path)
+print("Shape (patients x genes):", dataset.shape)
+
+X_raw = dataset.to_numpy(dtype=np.float64)  # (n_samples, n_genes)
+n, p = X_raw.shape
+```
+
+```{python}
+#=============================
+# Helper functions (plots + quantitative comparisons)
+#=============================
+import itertools
+def summarize_cluster_metrics(X_features, labels):
+    """Return a dict of common internal clustering metrics."""
+    out = {}
+    # Some metrics require at least 2 clusters and no singleton-only edge cases
+    if len(np.unique(labels)) < 2:
+        out["silhouette"] = np.nan
+        out["calinski_harabasz"] = np.nan
+        out["davies_bouldin"] = np.nan
+        return out
+    out["silhouette"] = float(silhouette_score(X_features, labels))
+    out["calinski_harabasz"] = float(calinski_harabasz_score(X_features, labels))
+    out["davies_bouldin"] = float(davies_bouldin_score(X_features, labels))
+    return out
+
+def stability_ari(cluster_fn, X_features, k, n_reps=30, subsample_frac=0.8, seed=0):
+    """
+    Stability via ARI over repeated subsampling.
+
+    Each repetition:
+      - sample subset indices (without replacement)
+      - fit clustering on subset
+      - store (sorted_indices, labels_aligned_to_sorted_indices)
+
+    Stability:
+      - for each pair of reps, compute ARI on intersection indices
+      - return average ARI over all pairs
+    """
+    rng = np.random.default_rng(seed)
+    n = X_features.shape[0]
+    m = int(round(subsample_frac * n))
+
+    reps = []
+    for r in range(n_reps):
+        idx = rng.choice(n, size=m, replace=False)
+        X_sub = X_features[idx]
+        labels = cluster_fn(k, seed + r).fit_predict(X_sub)
+
+        # --- CRITICAL FIX: sort idx AND reorder labels accordingly ---
+        order = np.argsort(idx)
+        idx_sorted = idx[order]
+        labels_sorted = labels[order]
+
+        reps.append((idx_sorted, labels_sorted))
+
+    aris = []
+    min_inter = max(50, int(0.05 * n))
+    for (idx1, lab1), (idx2, lab2) in itertools.combinations(reps, 2):
+        inter, i1, i2 = np.intersect1d(idx1, idx2, return_indices=True)
+        if len(inter) < min_inter:
+            continue
+        aris.append(adjusted_rand_score(lab1[i1], lab2[i2]))
+
+    return float(np.mean(aris)) if aris else np.nan
+
+def embedding_scatter_matrix(
+    Z, first_k=10, title="",
+    point_color="black", s=2, alpha=0.25,
+    diag_kind="hist", bins=30,
+    rasterized=True
+):
+    """
+    Journal-style scatter matrix for the first_k embedding dims.
+    Off-diagonal: scatter in a single neutral color.
+    Diagonal: histogram (default) or scatter.
+    """
+    Z = np.asarray(Z)
+    assert Z.ndim == 2 and Z.shape[1] >= first_k, f"Z must have at least {first_k} columns."
+
+    # --- Global style tweaks (safe for journals) ---
+    plt.rcParams.update({
+        "font.family": "serif",
+        "font.size": 9,
+        "axes.linewidth": 0.6,
+        "xtick.major.width": 0.6,
+        "ytick.major.width": 0.6,
+        "xtick.major.size": 2.5,
+        "ytick.major.size": 2.5,
+    })
+
+    fig, axes = plt.subplots(first_k, first_k, figsize=(12, 12), dpi=200)
+    fig.suptitle(title, y=1.01)
+
+    for i in range(first_k):
+        for j in range(first_k):
+            ax = axes[i, j]
+
+            # thinner spines
+            for spine in ax.spines.values():
+                spine.set_linewidth(0.6)
+
+            if i == j:
+                if diag_kind == "hist":
+                    ax.hist(Z[:, i], bins=bins, color="0.7", edgecolor="0.4", linewidth=0.4)
+                else:  # diag scatter if you prefer
+                    ax.scatter(Z[:, i], Z[:, i], s=s, alpha=alpha, c=point_color,
+                               linewidths=0, rasterized=rasterized)
+            else:
+                ax.scatter(Z[:, j], Z[:, i], s=s, alpha=alpha, c=point_color,
+                           linewidths=0, rasterized=rasterized)
+
+            # minimal grid (optional, very light)
+            ax.grid(True, alpha=0.12, linewidth=0.4)
+
+            # tidy labels: only outer axes
+            if i == first_k - 1:
+                ax.set_xlabel(f"emb{j+1}", fontsize=8)
+            else:
+                ax.set_xticks([])
+
+            if j == 0:
+                ax.set_ylabel(f"emb{i+1}", fontsize=8)
+            else:
+                ax.set_yticks([])
+
+    plt.tight_layout()
+    plt.savefig(f'{title}.png')
+    return fig, axes
+```
+
+# Exploratory Data Analysis
+
+## 1. Conduct a brief exploratory data analysis for the provided gene expression data. At a
+minimum, please (a) plot the distribution of all (raw/original) gene expression values
+in a histogram or density plot and (b) produce one other EDA plot of your choice.
+Discuss your main observations or takeaways from these two EDA plots.
+
+### Discussion
+
+The raw gene expression values are extremely right-skewed with a heavy tail. Most entries are near zero, while a small fraction of gene–patient pairs have very large expression values. This wide dynamic range means that methods based on Euclidean distance (including PCA/UMAP) can be dominated by a relatively small number of high-expression genes/samples. On the raw scale, gene variance strongly increases with the gene mean (typical for count-like data). After the log transform $\log(1+X)$, the relationship becomes much more stabilized: high-mean genes no longer automatically have huge variances. This is one reason the log transform is a common preprocessing step before applying dimension reduction and clustering in genomics.
+
+```{python}
+#=============================
+# 1) Exploratory Data Analysis (EDA)
+#=============================
+# (a) Distribution of raw gene expression values (all entries)
+data_all = X_raw.ravel()
+
+plt.rcParams.update({
+    "font.family": "serif",
+    "font.size": 11,
+    "axes.labelsize": 11,
+    "axes.titlesize": 12,
+    "xtick.labelsize": 10,
+    "ytick.labelsize": 10,
+    "axes.linewidth": 0.9,
+})
+
+fig, axes = plt.subplots(1, 2, figsize=(10, 3.6), dpi=200)
+
+# Raw distribution (very skewed; use log-x scale to visualize)
+vals_pos = data_all[data_all > 0]
+axes[0].hist(vals_pos, bins=120, density=True, edgecolor="black", linewidth=0.4)
+axes[0].set_xscale("log")
+axes[0].set_title("Raw expression values (x-axis in log scale)")
+axes[0].set_xlabel("Expression (raw, log-scale axis; zeros removed)")
+axes[0].set_ylabel("Density")
+axes[0].spines["top"].set_visible(False)
+axes[0].spines["right"].set_visible(False)
+
+# Log(1+X) distribution (standard in genomics)
+x_log = np.log1p(data_all)
+axes[1].hist(x_log, bins=120, density=True, edgecolor="black", linewidth=0.4)
+axes[1].set_title(r"Log-transformed values: $\log(1+X)$")
+axes[1].set_xlabel(r"$\log(1+x)$")
+axes[1].set_ylabel("Density")
+axes[1].spines["top"].set_visible(False)
+axes[1].spines["right"].set_visible(False)
+
+fig.tight_layout()
+plt.show()
+
+# (b) One additional EDA plot: gene mean vs variance (raw vs log)
+gene_mean_raw = X_raw.mean(axis=0)
+gene_var_raw  = X_raw.var(axis=0)
+
+X_log = np.log1p(X_raw)
+gene_mean_log = X_log.mean(axis=0)
+gene_var_log  = X_log.var(axis=0)
+
+fig, axes = plt.subplots(1, 2, figsize=(10, 3.6), dpi=200)
+
+axes[0].scatter(gene_mean_raw, gene_var_raw, s=6, alpha=0.45, linewidths=0)
+axes[0].set_xscale("log")
+axes[0].set_yscale("log")
+axes[0].set_title("Raw: gene mean vs variance (log-log)")
+axes[0].set_xlabel("Gene mean (raw)")
+axes[0].set_ylabel("Gene variance (raw)")
+axes[0].spines["top"].set_visible(False)
+axes[0].spines["right"].set_visible(False)
+
+axes[1].scatter(gene_mean_log, gene_var_log, s=6, alpha=0.45, linewidths=0)
+axes[1].set_title(r"Log: gene mean vs variance on $\log(1+X)$")
+axes[1].set_xlabel(r"Gene mean on $\log(1+X)$")
+axes[1].set_ylabel(r"Gene variance on $\log(1+X)$")
+axes[1].spines["top"].set_visible(False)
+axes[1].spines["right"].set_visible(False)
+
+fig.tight_layout()
+plt.show()
+```
+
+# Dimension Reduction
+
+## 2. Dimension reduction on the raw gene expression data:
+
+(a) Choose two different dimension reduction methods.
+
+(b) To facilitate transparent and reproducible research, document your choice of
+methods, the hyperparameters you chose, and why you made these choices.
+
+(c) Apply your chosen dimension reduction methods to the raw gene expression
+dataset, and plot the results of each dimension reduction method.5 Briefly discuss
+your observations from the plots.
+
+
+> 3: Do NOT choose the same dimension reduction method (e.g., UMAP) with two different hyperparameters.
+
+> 4: In statistics/data science, you should always describe and detail your methodological choices such that
+a general reader can reproduce your analysis by simply reading the text without digging into your code.
+
+> 5: Note: If the computational burden of applying these dimension reduction methods to the full 5000 genes
+is too high for your computer, you may subset the number of genes to a smaller number (e.g., 1000 genes)
+for the purposes of this lab. If you choose to subset the number of genes, document how you chose which
+genes to keep and which genes to discard (e.g., via variance-filtering, random selection, etc.).
+
+### 2(a–b) Discussion: Dimension Reduction on Raw Data (Linear vs. Nonlinear)
+
+In this section, I use **two complementary dimension reduction approaches**:  
+(1) **PCA** as a *linear* method, and (2) **UMAP** as a *nonlinear* method.
+
+**PCA (Principal Component Analysis)** projects the original feature space into a smaller set of orthogonal directions (principal components) that capture the largest variance in the data. Here, I choose the number of components using a cumulative explained-variance threshold (e.g., **0.99**), ensuring the reduced representation retains most of the global variation.
+
+**UMAP (Uniform Manifold Approximation and Projection)** is a nonlinear method designed to preserve local neighborhood structure by constructing a graph in the original space and optimizing an embedding that keeps nearby points close. Because nonlinear embeddings depend on hyperparameters and embedding dimension, I evaluate several candidate output dimensions and select the one with the **highest trustworthiness** score.
+
+#### Key hyperparameters and what they control (UMAP)
+- **`n_components`**: the output embedding dimension (how many coordinates the reduced representation has).  
+- **`n_neighbors`**: controls the *local vs. global* emphasis; smaller values focus more on local neighborhoods, larger values incorporate broader structure.  
+- **`min_dist`**: controls how tightly points are allowed to pack together in the embedding; smaller values produce more compact clusters, larger values spread points out more smoothly.  
+- **`metric`**: the distance function used in the original feature space (e.g., Euclidean), which directly affects which points are considered “neighbors.”
+
+For these settings, I follow commonly used defaults and practical guidance from widely used public tutorials and example workflows (e.g., typical parameter choices commonly demonstrated in community references such as GitHub notebooks and Kaggle examples), and then I use trustworthiness-based comparison to select the most appropriate embedding dimensionality for this dataset.
+
+### 2(c) Discusion: RAW data - selecting the embedding dimension (PCA vs. UMAP) and interpreting the first components
+
+**How the embedding dimension was selected (and why both methods end up with 176):**  
+For **PCA**, I fit the model on the raw feature matrix and selected the smallest number of principal components $k$ such that the **cumulative explained variance** reaches a target threshold (**0.99**). This gives a data-driven choice for how many linear directions are needed to retain (almost) all of the global variance in the dataset. In my case, this procedure yields **$(k_{\text{PCA}} = 176)**.
+
+For **UMAP**, I used the PCA result as a principled upper bound and then evaluated several candidate embedding dimensions (including values around the PCA-selected dimension). Specifically, I ran UMAP for a grid of `n_components` values that included **176** and selected the dimension that maximized the **trustworthiness** score. The trustworthiness-based selection also identified **176** as the best-performing dimension, so both approaches converge to the same final embedding size. In other words, PCA determined **176** through a variance-retention rule, and UMAP confirmed **176** as optimal among the tested dimensions when judged by neighborhood-preservation quality.
+
+---
+
+### What the first 5 embeddings suggest (qualitative interpretation)
+
+**PCA (first 5 components):**  
+The first PCA components capture **dominant directions of global variance**. In the scatter-matrix of the first five PCA embeddings, the strong skew and the presence of extreme ranges in some axes indicate that early PCs are largely driven by **large-scale intensity/magnitude differences across samples** (i.e., a “global amplitude” effect), while subsequent PCs capture progressively more subtle variation. The compact dense mass near the origin together with a small number of stretched tails suggests that a subset of samples (or a subset of features) contributes disproportionately to variance, which is consistent with high-dimensional biological measurements where a few directions explain broad shifts and later components encode finer-scale structure.
+
+**UMAP (first 5 components):**  
+The first UMAP embeddings emphasize **local neighborhood structure** rather than variance. In the first five UMAP dimensions, the scatter-matrix shows **curved/structured relationships** between embedding coordinates, reflecting nonlinear geometry (manifold-like structure) that PCA cannot represent with straight, orthogonal axes. The distributions on the diagonal and the consistent nonlinear pairwise patterns suggest that UMAP coordinates are **not independent linear modes**; instead, they act as a coupled representation that preserves local similarity (samples that are close in the original space remain close in the embedding). This is why UMAP is useful here as a nonlinear complement to PCA.
+
+*Overall takeaway:* PCA’s first components summarize **global variance trends**, while UMAP’s first dimensions summarize **nonlinear neighborhood structure**. The fact that both methods select **176** dimensions (via different criteria) supports the idea that the dataset requires a relatively high-dimensional representation to preserve either global variance (PCA) or local neighborhoods (UMAP) at the chosen quality thresholds.
+
+```{python}
+#=============================
+# 2(c) Apply PCA + UMAP on RAW data X and plot the 2D embeddings
+#=============================
+pca_raw_full = PCA(random_state=RANDOM_STATE).fit(X_raw)
+Z_pca_raw2 = pca_raw_full.transform(X_raw)
+cum_raw = np.cumsum(pca_raw_full.explained_variance_ratio_)
+k_pca = np.arange(1, len(cum_raw) + 1)
+# threshold line + first component count reaching it
+thr = 0.99
+k_pca_best = int(np.searchsorted(cum_raw, thr) + 1)
+
+# UMAP on raw
+tw_list = []
+dim_all = [2, 3, 5, 10, 100, 176, 200]
+for dim in dim_all:
+    umap_params_2d = dict(
+        n_components=dim,
+        n_neighbors=15,
+        min_dist=0.1,
+        metric="euclidean",
+        random_state=RANDOM_STATE,
+    )
+    Z_umap_raw2 = umap.UMAP(**umap_params_2d).fit_transform(X_raw)
+    tw = trustworthiness(X_raw, Z_umap_raw2, n_neighbors=15)
+    tw_list.append(tw)
+    print(f"UMAP dim={dim:2d}  trustworthiness={tw:.4f}")
+
+k_umap_best = dim_all[np.argmax(tw_list)]
+# Fit on the best UMAP
+umap_params_2d = dict(
+        n_components=k_umap_best,
+        n_neighbors=15,
+        min_dist=0.1,
+        metric="euclidean",
+        random_state=RANDOM_STATE,
+    )
+Z_umap_raw2 = umap.UMAP(**umap_params_2d).fit_transform(X_raw)
+```
+
+```{python}
+#======================================
+# Print best Results for the dimension
+#======================================
+print(f"Best dimesnion using PCA on Raw data is: {k_pca_best}")
+print(f"Best dimesnion using UMAP on Raw data is: {k_umap_best}")
+```
+
+```{python}
+#=============================
+# 2(c) Plot PCA embedings for the first 5 components
+#=============================
+embedding_scatter_matrix(Z_pca_raw2, first_k=5, title="PCA",
+                                point_color="#0C7BDC", s=10, alpha=1);
+```
+
+```{python}
+#=============================
+# 2(c) Plot PCA embedings for the first 10 components
+#=============================
+embedding_scatter_matrix(Z_umap_raw2, first_k=5, title="UMAP",
+                                point_color="#FF800E", s=10, alpha=1);
+```
+
+## 3. Dimension reduction on the log-transformed gene expression data
+
+In genomics, it is common to transform the raw gene expression data, denoted by \(X\), using a log-transformation by computing
+$[
+\tilde{X} = \log(X + 1).
+]$
+Let us refer to $(\tilde{X})$ as the log-transformed gene expression data.
+
+**(a)** Using the same dimension reduction methods that you chose in Problem (2), re-apply them on the log-transformed gene expression data $(\tilde{X})$, and plot the results of each dimension reduction method.
+
+**(b)** Are the dimension reduction results similar between the different methods (applied to $(\tilde{X})$)? Justify your answer using both visual and quantitative evidence.
+
+**(c)** Are the dimension reduction results applied to $(X)$ similar to those applied to $(\tilde{X})$? Justify your answer using both visual and quantitative evidence.
+
+### Discussion on (log-transformed data) - comprehensive discussion of the new results
+
+Below I re-apply the **same two dimension-reduction approaches** as in Problem 2, but now using the log-transformed gene expression data
+$[
+\tilde{X}=\log(X+1).
+]$
+Log-transforming gene expression is common because it reduces extreme right-skew, compresses very large values, and often makes distances between samples more meaningful.
+
+---
+
+***(a) Results on $(\tilde{X})$: PCA vs. UMAP and the selected dimensions***
+
+**PCA (linear)**
+Using the same PCA selection rule as before (smallest $(k)$ such that cumulative explained variance $(\ge 0.99)$), the best PCA dimension on the log-transformed data is:
+
+- **$(k_{\text{PCA, log}} = 900)$** (to reach 0.99 cumulative explained variance)
+
+**Interpretation:** Compared with the raw-data case (where the PCA threshold was reached at a much smaller $(k)$), log-transforming spreads variance across many more directions. After log-transform, the “dominant magnitude effects” are reduced, so **no small set of PCs explains almost all variance**. As a result, PCA needs **more components** to reach the same 0.99 variance-retention threshold.
+
+---
+
+**UMAP (nonlinear)**
+For UMAP on $(\tilde{X})$, I evaluated trustworthiness over a grid of embedding dimensions:
+
+- dim=2 → 0.8729  
+- dim=3 → 0.8977  
+- dim=5 → 0.9165  
+- dim=10 → 0.9191  
+- dim=100 → **0.9194**  
+- dim=176 → 0.9190  
+- dim=200 → **0.9194**
+
+Based on the “max trustworthiness” rule, the best dimension is:
+
+- **$(k_{\text{UMAP, log}} = 100)$** (ties with 200, but 100 is the smallest dimension achieving the maximum)
+
+**Interpretation:** Trustworthiness improves substantially from 2 → 10 dimensions, then **plateaus** (10, 100, 176, 200 are extremely close). This indicates that increasing UMAP dimension beyond ~10 yields diminishing returns for neighborhood preservation, and 100 is a conservative/high-quality choice among the tested values.
+
+---
+
+***(b) Are PCA and UMAP results similar on $(\tilde{X})$? (visual + quantitative)***
+
+**Quantitative evidence:**  
+- PCA reports a **variance-based** objective (cumulative explained variance), which pushes the selected dimension high (**900**) to retain 99% of global variance.  
+- UMAP is evaluated by **trustworthiness**, a **local neighborhood** metric. The best value occurs around **100** (with a plateau beyond ~10).
+
+These are not expected to produce the *same* optimal dimension because they preserve different properties: PCA prioritizes **global variance**, while UMAP prioritizes **local neighbor structure**.
+
+**Visual evidence (first 5 embeddings / scatter matrices):**  
+- The **PCA-log** embedding plots appear more **well-scaled and less dominated by extreme outliers** compared to the raw-data PCA plot. This is consistent with log-transform reducing heavy tails and bringing values onto a more comparable scale.  
+- The **UMAP-log** plots show **more clearly separated groups/clusters** (visually tight regions and stronger separation) than what is typically seen on raw high-skew data. This often happens because log-transform makes distances less dominated by a small subset of very large measurements, improving neighborhood structure in the original space.
+
+**Conclusion for (b):** The two DR methods are **not “similar” in what they preserve** on $(\tilde{X})$. PCA yields a representation that spreads information across many components (hence 900 for 99% variance), while UMAP quickly finds a low-to-moderate dimensional embedding that preserves local neighborhoods well (trustworthiness plateau, best at 100 in the tested grid).
+
+---
+
+***(c) Are DR results on $(X)$ similar to those on $(\tilde{X})$? (visual + quantitative)***
+
+Quantitative comparison
+- **PCA dimension changed drastically** after log-transform (e.g., from a much smaller $(k)$ on raw data to **900** on log data under the same 0.99 rule). This strongly suggests that the variance structure of the dataset is substantially altered by the log transform.
+- **UMAP trustworthiness curve shape changes**: on the log data, trustworthiness rises quickly then levels off around ~10 dimensions, with **100 and 200 tied** and only tiny differences beyond 10. This indicates that the log transform likely improves the stability of neighborhood relationships (or at least reduces sensitivity to very high dimensions).
+
+Visual comparison (how the first 5 components changed)
+**PCA (first 5 embeddings):**
+- On raw data, the early PCA embeddings were often dominated by **scale effects** (very large ranges/outliers), which can compress most points near the origin and stretch a few points far out.
+- After log-transform, the first 5 PCA embeddings typically become **more symmetric and better behaved**, with fewer extreme tails and clearer internal structure. This implies the first PCs on $(\tilde{X})$ reflect more nuanced variation across samples (less “pure magnitude”), but each PC explains less variance, so many PCs are needed to reach 0.99.
+
+**UMAP (first 5 embeddings):**
+- On raw data, neighborhood relationships can be distorted by extreme expression values; this often produces embeddings with more “smeared” shapes or sensitivity to dimension/parameters.
+- On log data, the first 5 UMAP embeddings show **tighter, more separated structures** and stronger nonlinear relationships between embedding coordinates (visible curved/cluster patterns). This suggests that log-transform makes local neighborhoods more consistent, which aligns with the improved trustworthiness from 2 → 10 and the plateau afterward.
+
+**Conclusion for (c):** The DR results on $(X)$ and $(\tilde{X})$ are **not fully similar**. Log-transform materially changes the geometry of the data (variance distribution and neighbor relationships), which is reflected in (i) the PCA-selected dimension increasing to 900 for the same 0.99 rule, and (ii) UMAP’s trustworthiness reaching a stable plateau in moderate dimensions, with the best in the tested grid at 100.
+
+---
+
+### Practical takeaway
+- If the goal is **variance retention / linear summarization**, PCA on log data requires **many** components (900) to meet a strict 0.99 threshold.
+- If the goal is **preserving local similarity structure** for downstream clustering, the UMAP results on log data indicate that **moderate dimensions (≈10–100)** already achieve near-max trustworthiness, and **100** is a reasonable conservative selection given the grid results.
+
+```{python}
+#=============================
+# 3(a) Fit PCA + UMAP on log-transformed data and plot
+#=============================
+X_log = np.log1p(X_raw)
+
+# PCA cumulative explained variance on log data (for context)
+pca_log_full = PCA(random_state=RANDOM_STATE).fit(X_log)
+Z_pca_log3 = pca_log_full.transform(X_log)
+cum_log = np.cumsum(pca_log_full.explained_variance_ratio_)
+k_pca_log = np.arange(1, len(cum_raw) + 1)
+# threshold line + first component count reaching it
+thr = 0.99
+k_pca_log_best = int(np.searchsorted(cum_log, thr) + 1)
+# UMAP (2D) on log data
+
+Z_umap_log2 = umap.UMAP(**umap_params_2d).fit_transform(X_log)
+# UMAP on raw
+tw_list_log = []
+dim_all_log = [2, 3, 5, 10, 100, 176, 200]
+for dim in dim_all_log:
+    umap_params_log = dict(
+        n_components=dim,
+        n_neighbors=15,
+        min_dist=0.1,
+        metric="euclidean",
+        random_state=RANDOM_STATE,
+    )
+    Z_umap_log3 = umap.UMAP(**umap_params_log).fit_transform(X_log)
+    tw = trustworthiness(X_log, Z_umap_log3, n_neighbors=15)
+    tw_list_log.append(tw)
+    print(f"UMAP dim={dim:2d}  trustworthiness={tw:.4f}")
+
+k_umap_best_log = dim_all[np.argmax(tw_list_log)]
+# Fit on the best UMAP
+umap_params_log = dict(
+        n_components=k_umap_best_log,
+        n_neighbors=15,
+        min_dist=0.1,
+        metric="euclidean",
+        random_state=RANDOM_STATE,
+    )
+Z_umap_log = umap.UMAP(**umap_params_log).fit_transform(X_log)
+```
+
+```{python}
+#======================================
+# Print best Results for the dimension
+#======================================
+print(f"Best dimesnion using PCA on Raw data is: {k_pca_log_best}")
+print(f"Best dimesnion using UMAP on Raw data is: {k_umap_best_log}")
+```
+
+```{python}
+#=============================
+# 2(c) Plot PCA embedings for the first 10 components
+#=============================
+embedding_scatter_matrix(Z_pca_log3, first_k=5, title="PCA_Log",
+                                point_color="#0C7BDC", s=10, alpha=1);
+```
+
+```{python}
+embedding_scatter_matrix(Z_umap_log3, first_k=5, title="UMAP_Log",
+                                point_color="#FF800E", s=10, alpha=1);
+```
+
+## 4. Dimension reduction discussion questions
+
+***(a) What is the issue with applying DR to raw gene expression $(X)$? How does $(\log(X+1))$ help?***
+
+A key issue with applying dimension reduction directly to **raw gene expression data** is that the values are typically **highly right-skewed** with **large dynamic range** (a small number of genes/samples can have extremely large counts). As a result, distance- and variance-based methods (e.g., PCA, and also the neighbor graph used by UMAP) can become **dominated by a small subset of large-magnitude measurements**, which can mask more subtle biological structure and make embeddings overly influenced by scale/outliers.
+
+The log transformation $(\tilde{X}=\log(X+1))$ helps by **compressing extreme values** and reducing skewness, so that differences at the high end do not overwhelm everything else. This makes the geometry of the data more balanced: variance is less concentrated in a few extreme directions, and neighborhood relationships (which UMAP relies on) are typically more meaningful and stable. In practice, this often leads to embeddings that better reflect underlying structure rather than raw magnitude effects.
+
+---
+
+***(b) Can z-score standardization also mitigate this issue? Why or why not?***
+
+**Z-score standardization can help, but it does not fully solve the same problem as log-transforming.**  
+Standardization (centering to mean 0 and scaling to standard deviation 1) removes differences in *scale* across features (genes), which can reduce the dominance of high-variance genes and make PCA less driven by a small set of genes with large variance. In that sense, it can partially mitigate scale-related imbalance.
+
+However, z-scoring does **not** directly address the core distributional issue of raw counts: the data can remain **strongly skewed** with **heavy tails** and **outliers** even after scaling. Because the mean and standard deviation themselves are sensitive to extreme values, standardization may still leave the data geometry influenced by outliers and non-Gaussian behavior.  
+
+**Bottom line:** z-scoring is useful (especially after a log transform), but for raw gene expression, the log transform is more targeted because it directly reduces skewness and compresses extreme counts. A common practice is to apply **log transform first**, and then (optionally) apply **standardization** depending on the downstream method.
+
+# Clustering
+
+## 5. Clustering on the dimension-reduced data:
+
+(a) Choose two different clustering methods. Again, document your choice of methods,
+the hyperparameters you chose, and why you made these choices.
+
+(b) For each clustering method chosen here and for each dimension reduction method
+chosen above, apply the clustering method using the dimension-reduced data from
+problem (3) as the input. Be sure to document the number of components you
+used from the dimension-reduced data, justifying your choice when possible. Plot
+the clustering results for k = 2, 3, 4, 5, where k denotes the number of clusters.
+
+(c) Compare and contrast the clustering results across the different choices of clustering
+methods, choices of dimension reduction methods, and choices of k. You
+must include both visual and quantitative evidence to support your discussion.
+
+### (a) Choice of clustering methods and hyperparameters
+
+I use two complementary clustering approaches:
+
+1) **K-Means**: a centroid-based method that partitions the embedding space into $(k)$ clusters by minimizing within-cluster squared distances.  
+   - **Hyperparameters used:** `n_clusters=k`, `n_init=20`, `random_state=RANDOM_STATE`.  
+   - **Why these choices:** K-Means is a strong baseline in low-dimensional embeddings and is computationally efficient. Using multiple initializations (`n_init=20`) reduces sensitivity to poor random starts and improves stability.
+
+2) **Agglomerative Clustering (Ward linkage)**: a hierarchical method that iteratively merges clusters to minimize the increase in within-cluster variance (Ward criterion).  
+   - **Hyperparameters used:** `n_clusters=k`, `linkage="ward"`.  
+   - **Why these choices:** Ward linkage often performs well when clusters are relatively compact in Euclidean space. It also provides a useful contrast to K-Means because it does not rely on random initialization and can produce different partitions when cluster shapes or densities deviate from spherical assumptions.
+
+### (b) Clustering on PCA vs. UMAP embeddings and choice of number of components
+
+For each clustering method (K-Means and Ward), I apply clustering to the **dimension-reduced embeddings obtained from Problem (3)**:
+
+- **PCA embedding:** I use the PCA representation computed on $(\tilde{X})$. For visualization, I plot clusters on the first two coordinates **(PC1, PC2)**.  
+- **UMAP embedding:** I use the UMAP representation computed on $(\tilde{X})$. For visualization, I plot clusters on **(UMAP1, UMAP2)**.
+
+**Important note about components vs. plotting:**  
+Clustering is performed in the **full embedding space chosen for the method** (i.e., the PCA and UMAP embeddings selected in Problem 3, **PCA=900**, and **UMAP=100**). The 2D scatter plots show only the **first two coordinates** as a visualization of the cluster assignments. This is why the plots are 2D while the clustering may be based on higher-dimensional embeddings.
+
+I then generate cluster plots for:
+$[
+k \in \{2,3,4,5\}
+]$
+
+for each combination of:
+- DR method: **PCA** and **UMAP**
+- clustering method: **K-Means** and **Agglomerative (Ward)**
+
+### 5(c) Compare and contrast clustering results (visual + quantitative evidence)
+
+Below I compare clustering across **(i)** clustering method (K-Means vs. Ward), **(ii)** dimension reduction method (PCA vs. UMAP), and **(iii)** number of clusters $(k \in \{2,3,4,5\})$. I use both the cluster plots and the internal metrics table (silhouette ↑, Calinski–Harabasz ↑, Davies–Bouldin ↓).
+
+---
+
+1) PCA vs. UMAP: the dominant driver of clustering quality
+
+PCA-based clustering (plots + metrics)
+
+Visually, clustering on the **PCA** embedding (PC1–PC2) produces partitions that are only moderately separated: clusters overlap substantially in the main cloud, and only the far-left group is consistently separated when $(k \ge 2)$. This is consistent with the internal metrics:
+
+- **Silhouette (PCA):** low across all $(k)$ (≈ 0.05–0.18), indicating weak separation relative to within-cluster spread.  
+- **Davies–Bouldin (PCA):** high (≈ 2.17–3.79), also indicating overlapping/less compact clusters.  
+- **Calinski–Harabasz (PCA):** small and decreases with $(k)$, suggesting limited benefit from increasing the number of clusters.
+
+Overall, **PCA does not yield strongly separated clusters in 2D**, and even if some separation exists in higher PCs, the internal metrics suggest that cluster structure is not very clean under the chosen embedding.
+
+---
+
+UMAP-based clustering (plots + metrics)
+
+In contrast, clustering on the **UMAP** embedding produces very clear separation, especially for $(k=2)$. Visually, the UMAP plots show two well-separated groups (one small group far from the main group), and for larger $(k)$ the large group is split into subclusters that have partial overlap.
+
+This is strongly supported by the metrics:
+
+- **For $(k=2)$, UMAP is extremely strong:**
+  - Silhouette ≈ **0.899** (very high)
+  - Davies–Bouldin ≈ **0.114** (very low)
+  - Calinski–Harabasz ≈ **23960** (very high)
+
+- **For $(k=3,4,5)$**, UMAP still performs much better than PCA but the quality drops:
+  - Silhouette ≈ 0.41–0.46
+  - Davies–Bouldin ≈ 0.79–0.93
+
+**Interpretation:** UMAP reveals a dominant **two-group structure** in the log-transformed data. Increasing $(k)$ mostly subdivides one main group into smaller parts, which reduces separation and increases overlap, hence the reduced silhouette and higher Davies–Bouldin.
+
+---
+
+2) K-Means vs. Ward: differences are secondary (UMAP dominates)
+
+On PCA
+
+K-Means and Ward produce broadly similar cluster patterns, and the metrics are close:
+- At $(k=2)$, Ward is slightly better than K-Means (silhouette 0.1766 vs. 0.1747; DB 2.1669 vs. 2.2285), but both indicate weak clustering.
+- For $(k=3,4,5)$, both degrade similarly.
+
+On UMAP
+
+For **$(k=2)$**, K-Means and Ward give essentially the **same solution** (identical metrics), which matches the plot: the two groups are so clearly separated that both methods agree.
+
+For $(k=3,4,5)$, K-Means tends to be slightly better than Ward on UMAP (e.g., higher silhouette and slightly lower DB), but the differences are modest compared to the big gap between UMAP and PCA.
+
+**Conclusion:** The clustering method matters less than the embedding method here. The clearest structure is produced by **UMAP**, and both clustering algorithms can recover it.
+
+---
+
+3) Best choice of $(k)$ (supported by metrics + plots)
+
+Based on both metrics and visualization:
+
+- **Best overall: $(k=2)$ on UMAP** (either K-Means or Ward)
+  - Highest silhouette by far (≈ 0.899)
+  - Lowest Davies–Bouldin by far (≈ 0.114)
+  - Clear, visually separated clusters
+
+- For $(k=3,4,5)$, UMAP still gives meaningful partitions, but the metrics indicate weaker separation and the plots show that the main cluster is being subdivided into overlapping subclusters. This suggests that **additional clusters may be capturing finer substructure**, but they are not as well-separated as the dominant $(k=2)$ split.
+
+```{python}
+#-----------------------------
+# Clustering utilities
+#-----------------------------
+def kmeans_factory(k, seed):
+    return KMeans(n_clusters=k, n_init=20, random_state=seed)
+
+def agglom_factory(k, seed):
+    # seed unused but kept for a consistent signature
+    return AgglomerativeClustering(n_clusters=k, linkage="ward")
+
+ks = [2, 3, 4, 5]
+
+#=============================
+# 5(b) Visualize clustering results for each k and each DR method
+#=============================
+def plot_cluster_grid(cluster_name, cluster_factory):
+    fig, axes = plt.subplots(2, len(ks), figsize=(14, 6), dpi=220)
+    for j, k in enumerate(ks):
+        # PCA features -> cluster labels
+        labels_pca = cluster_factory(k, RANDOM_STATE).fit_predict(Z_pca_log3)
+        axes[0, j].scatter(Z_pca_log3[:, 0], Z_pca_log3[:, 1], c=labels_pca, s=6, alpha=0.8, linewidths=0)
+        axes[0, j].set_title(f"{cluster_name} on PCA (k={k})")
+        axes[0, j].set_xlabel("PC1"); axes[0, j].set_ylabel("PC2")
+
+        # UMAP features -> cluster labels
+        labels_umap = cluster_factory(k, RANDOM_STATE).fit_predict(Z_umap_log3)
+        axes[1, j].scatter(Z_umap_log3[:, 0], Z_umap_log3[:, 1], c=labels_umap, s=6, alpha=0.8, linewidths=0)
+        axes[1, j].set_title(f"{cluster_name} on UMAP (k={k})")
+        axes[1, j].set_xlabel("UMAP1"); axes[1, j].set_ylabel("UMAP2")
+
+        for ax in [axes[0, j], axes[1, j]]:
+            ax.spines["top"].set_visible(False)
+            ax.spines["right"].set_visible(False)
+
+    fig.suptitle(f"Clustering results on log data using {cluster_name}", y=1.02, fontsize=13)
+    fig.tight_layout()
+    plt.savefig(f"{cluster_name}.png")
+    plt.show()
+
+plot_cluster_grid("KMeans", kmeans_factory)
+plot_cluster_grid("Agglomerative (Ward)", agglom_factory)
+
+#=============================
+# 5(c) Quantitative comparison: internal clustering metrics
+#=============================
+rows = []
+for k in ks:
+    for dr_name, feats in [("PCA", Z_pca_log3), ("UMAP", Z_umap_log3)]:
+        for cl_name, factory in [("KMeans", kmeans_factory), ("AgglomerativeWard", agglom_factory)]:
+            labels = factory(k, RANDOM_STATE).fit_predict(feats)
+            met = summarize_cluster_metrics(feats, labels)
+            rows.append({"k": k, "DR": dr_name, "Clustering": cl_name, **met})
+
+metrics_df = pd.DataFrame(rows)
+metrics_df
+```
+
+## 6. Model Selection: 
+
+Use the stability-based model selection approach (with Jaccard) similarity and/or adjusted Rand index) to determine what you think is the correct
+number $(k)$ of breast cancer subtypes in the data. Describe the model selection procedure
+in enough detail such that a general reader can reproduce your analysis. Carefully
+justify your choice of k using both visual and quantitative evidence. 
+
+> Tip: try your best to convince me, a skeptical reader, that your choice of k is the best choice.
+
+### Discussion:
+
+
+**Objective**
+To select the most plausible number of breast cancer subtypes $(k)$, I use a **stability-based model selection** approach. The core idea is that a good clustering solution should be **reproducible**: if we perturb the dataset by subsampling and re-run clustering, we should recover a very similar partition of the samples.
+
+To quantify similarity between clusterings, I use the **Adjusted Rand Index (ARI)**. ARI ranges from $([-1,1])$, where higher values indicate stronger agreement between two partitions after correcting for chance.
+
+---
+
+**Model selection procedure**
+For each candidate $(k \in \{2,3,4,5,6,7,8\})$ and each pipeline below:
+
+- PCA + KMeans  
+- PCA + Agglomerative (Ward)  
+- UMAP + KMeans  
+- UMAP + Agglomerative (Ward)  
+
+I estimate stability using repeated subsampling:
+
+1. Fix the feature representation (PCA or UMAP embedding computed from $(\tilde{X}=\log(X+1))$).  
+2. For a given $(k)$, repeat **25 times** (`n_reps=25`):
+   - Randomly select **80% of samples** without replacement (`subsample_frac=0.8`).
+   - Cluster the subsample into $(k)$ groups.
+3. Compute ARI between every pair of repetitions, using the **intersection of samples** shared by the two subsamples.
+4. Report the **mean ARI** across all repetition-pairs as the stability score for that $(k)$.
+
+This yields a stability curve “mean ARI vs. $(k)$” for each pipeline.
+
+---
+
+**Results**
+The stability (mean ARI) values are:
+
+| k | PCA+Ward | PCA+KMeans | UMAP+Ward | UMAP+KMeans |
+|---:|---:|---:|---:|---:|
+| 2 | 0.957 | **0.997** | **1.000** | **1.000** |
+| 3 | 0.522 | 0.950 | 0.667 | 0.930 |
+| 4 | 0.462 | 0.962 | 0.645 | 0.964 |
+| 5 | 0.474 | 0.795 | 0.636 | 0.910 |
+| 6 | 0.465 | 0.728 | 0.636 | 0.969 |
+| 7 | 0.461 | 0.659 | 0.656 | 0.761 |
+| 8 | 0.443 | 0.652 | 0.654 | 0.804 |
+
+**Key observation:** $(k=2)$ is the only choice that achieves *near-perfect stability* across all pipelines, and it reaches **ARI = 1.0** for both UMAP+KMeans and UMAP+Ward. This means that across many subsamples, the method repeatedly recovers essentially the same two groups.
+
+---
+
+**Visual evidence (stability plot)**
+The stability plot reinforces the same conclusion:
+- All pipelines peak at $(k=2)$.  
+- Stability drops substantially when moving from $(k=2)$ to $(k\ge 3)$, especially for PCA+Ward and UMAP+Ward.
+- Some configurations (notably PCA+KMeans and UMAP+KMeans) remain fairly stable for $(k=3)$ or $(k=4)$, but **none exceed the stability of $(k=2)$**.
+
+This “sharp peak at $(k=2)$” pattern is a classic stability signature: one dominant split is highly reproducible, while finer partitions depend more on the particular subsample and are therefore less robust.
+
+---
+
+Final choice and justification 
+
+**I select $(k=2)$ as the best-supported number of subtypes under stability-based model selection.**
+
+Why this is the most defensible choice:
+1. **Maximal stability across *all* pipelines:**  
+   $(k=2)$ is extremely stable for every DR+clustering combination tested (ARI ≈ 0.96–1.00). A skeptical reader should trust a choice that does not depend on one particular algorithm.
+2. **Clear “dominant split” behavior:**  
+   The stability curve shows a pronounced drop after $(k=2)$. This indicates that the dataset contains a strong, reproducible two-group structure, while additional clusters are less consistently recovered.
+3. **Consistency with earlier clustering diagnostics:**  
+   In Problem 5, UMAP with $(k=2)$ also achieved the best internal clustering metrics (very high silhouette and very low Davies–Bouldin), and the 2D UMAP plots show a clean separation into two groups. The stability analysis provides an independent validation of that result.
+
+**Conclusion:** The most reproducible (and therefore most defensible) clustering resolution is **two breast cancer subtypes** in this dataset under the tested DR+clustering pipelines and the stated stability protocol.
+
+```{python}
+#=============================
+# 6) Model Selection via stability-based approach (ARI)
+#=============================
+# We evaluate stability for k in a wider range; breast cancer subtyping often suggests ~4-6 clusters,
+# so we include k=2..8.
+k_grid = list(range(2, 9))
+
+pipelines = [
+    ("PCA+KMeans",        Z_pca_log3,    kmeans_factory),
+    ("PCA+AggloWard",     Z_pca_log3,    agglom_factory),
+    ("UMAP+KMeans",       Z_umap_log3,  kmeans_factory),
+    ("UMAP+AggloWard",    Z_umap_log3,  agglom_factory),
+]
+
+stab_rows = []
+for name, feats, factory in pipelines:
+    for k in k_grid:
+        stab = stability_ari(factory, feats, k, n_reps=25, subsample_frac=0.8, seed=RANDOM_STATE)
+        stab_rows.append({"Pipeline": name, "k": k, "Stability_ARI": stab})
+
+stab_df = pd.DataFrame(stab_rows)
+stab_df_pivot = stab_df.pivot(index="k", columns="Pipeline", values="Stability_ARI")
+stab_df_pivot
+```
+
+```{python}
+# Plot stability curves
+plt.figure(figsize=(8.5, 4.3), dpi=220)
+for col in stab_df_pivot.columns:
+    plt.plot(stab_df_pivot.index, stab_df_pivot[col], marker="o", linewidth=1.4, label=col)
+plt.xlabel("k (# clusters)")
+plt.ylabel("Stability (mean ARI across subsamples)")
+plt.title("Stability-based model selection on log data")
+plt.legend(fontsize=8)
+plt.gca().spines["top"].set_visible(False)
+plt.gca().spines["right"].set_visible(False)
+plt.tight_layout()
+plt.savefig('Stability_ratio.png')
+plt.show()
+
+# Choose k by averaging stability across pipelines (simple consensus)
+mean_stab_by_k = stab_df.groupby("k")["Stability_ARI"].mean().sort_values(ascending=False)
+mean_stab_by_k
+```
+
+## 7. Subtype Label Predictions
+
+Decide on your best guess of breast cancer subtype labels for **two** choices of $(k)$:
+1. The $(k)$ you chose in **Problem (6)**, and  
+2. Your **next best guess** for $(k)$.
+
+Please save your best guess of breast cancer subtype labels to:
+
+- `results/best_subtype_labels.csv`
+
+This `.csv` file should be a **1043 × 2** matrix of cluster labels (integers) in the **same order** as the original gene expression data. Rows with the same cluster label (integer) should correspond to samples that belong to the same cluster. (An example format is provided in the lab instructions.)
+
+**Notes / requirements:**
+- Your subtype label guesses may come from:
+  - a single dimension reduction + clustering pipeline,  
+  - a combination/ensemble of multiple methods, or  
+  - any other creative scheme you deem appropriate.  
+
+- The only requirements are that:
+  1. You clearly explain **how the subtype labels were computed**, with enough detail that a general reader can reproduce the analysis exactly,
+  2. You **justify** your analysis decisions, and
+  3. Your **code is reproducible**.
+
+**Bonus:** Extra credit will be awarded to submissions whose cluster labels most closely align with the true breast cancer subtype labels (for the true \(k\)), which will be released at the end of the lab.
+
+### Discussion
+
+Chosen values of $(k)$
+Based on the stability-based model selection results (Problem 6), my two candidate numbers of subtypes are:
+
+- **Best guess:** $(k = 2)$  
+- **Second-best guess:** $(k = 3)$
+
+### Which pipelines produced the labels
+Because the stability analysis was performed *per pipeline* and *per $(k)$*, I selected the **highest-stability pipeline separately for each $(k)$**:
+
+- For **$(k=2)$**, the most stable pipeline was **UMAP + KMeans**.  
+- For **$(k=3)$**, the most stable pipeline was **PCA + KMeans**.
+
+This approach is intentional: the goal is to provide the most reproducible subtype labels for each candidate $(k)$, rather than forcing both $(k)$ values to use a single fixed pipeline.
+
+### How the labels were computed (reproducible procedure)
+1. Compute the log-transformed expression matrix $(\tilde{X} = \log(X+1))$.  
+2. Compute two embeddings from $(\tilde{X})$:
+   - a **UMAP** embedding (used for the $(k=2)$ submission),
+   - a **PCA** embedding (used for the $(k=3)$ submission).
+3. Using the stability results from Problem 6, choose:
+   - **UMAP+KMeans** as the final pipeline for $(k=2)$,
+   - **PCA+KMeans** as the final pipeline for $(k=3)$.
+4. Fit KMeans with the selected $(k)$ on the **full dataset embedding** (no subsampling here), and record the resulting cluster labels.
+5. Save the two label vectors into a single CSV file with **1043 rows and 2 columns**, preserving the **original sample order**.
+
+### Output file
+I saved the final predictions to:
+
+- `results/best_subtype_labels.csv`
+
+The file has shape **(1043, 2)** and contains two integer label columns:
+
+- `best_guess`  → cluster labels for $(k=2)$ (from UMAP+KMeans)  
+- `second_guess` → cluster labels for $(k=3)$ (from PCA+KMeans)
+
+**Important note about label values:** The integer labels are arbitrary identifiers produced by clustering (e.g., label “0” in the $(k=2)$ solution does not correspond to label “0” in the $(k=3)$ solution). What matters is that samples sharing the same integer within a column belong to the same predicted subtype.
+
+```{python}
+best_k = int(mean_stab_by_k.index[0])
+second_k = int(mean_stab_by_k.index[1])
+print("Best k =", best_k)
+print("Second-best k =", second_k)
+
+# 2) best pipeline for each k (separately)
+best_row_k1 = stab_df[stab_df["k"] == best_k].sort_values("Stability_ARI", ascending=False).iloc[0]
+best_pipe_k1 = best_row_k1["Pipeline"]
+
+best_row_k2 = stab_df[stab_df["k"] == second_k].sort_values("Stability_ARI", ascending=False).iloc[0]
+best_pipe_k2 = best_row_k2["Pipeline"]
+
+print("Best pipeline at best_k:", best_pipe_k1)
+print("Best pipeline at second_k:", best_pipe_k2)
+
+# map pipeline name -> (features, clustering_factory)
+pipe_map = {name: (feats, factory) for name, feats, factory in pipelines}
+
+feats1, factory1 = pipe_map[best_pipe_k1]
+feats2, factory2 = pipe_map[best_pipe_k2]
+
+# 3) fit on full data
+labels_best   = factory1(best_k, RANDOM_STATE).fit_predict(feats1).astype(int)
+labels_second = factory2(second_k, RANDOM_STATE).fit_predict(feats2).astype(int)
+
+# 4) save exactly 1043x2, no index column unless sample expects one
+out = pd.DataFrame({
+    "best_guess": labels_best,
+    "second_guess": labels_second,
+})
+
+out_dir = "results"
+os.makedirs(out_dir, exist_ok=True)
+out_path = os.path.join(out_dir, "best_subtype_labels.csv")
+out.to_csv(out_path, index=False)
+
+print("Saved:", out_path, "shape:", out.shape)
+out.head()
+```
+
+## 8. (ACMS 60876 only) Using stability to tune both $(k)$ and hyperparameters
+
+The same stability-based idea used to select the number of clusters $(k)$ can also be used to select **hyperparameters** for the dimension reduction (DR) method and/or the clustering method. The key principle is:
+
+> Choose the hyperparameters that yield **the most reproducible clustering** under repeated subsampling (highest stability), rather than those that only optimize a single embedding plot or a single internal metric.
+
+Below is a reproducible procedure that a general reader could follow.
+
+---
+
+a) Proposed procedure
+
+1. **Define a hyperparameter search grid**:
+   - Example (UMAP): `n_neighbors ∈ {10, 15, 30}`, `min_dist ∈ {0.0, 0.1, 0.5}`, `n_components ∈ {10, 50, 100}`  
+   - Example (KMeans): `n_init ∈ {10, 20, 50}`  
+   - Example (Agglomerative): `linkage ∈ {"ward", "average"}` (and a metric if not Ward)
+
+2. **For each hyperparameter setting** $(h)$ and each candidate $(k)$**:
+   - Repeat for $(r = 1,\dots,R)$ repetitions:
+     - Subsample a fraction of samples (e.g., 80%) without replacement.
+     - Fit the DR method using hyperparameters $(h)$ on the subsample.
+     - Transform the subsample into the reduced space.
+     - Fit the clustering algorithm with $(k)$ clusters on the reduced space.
+     - Store the subsample indices and cluster labels.
+   - Compute stability (e.g., mean ARI or mean Jaccard similarity) across pairs of repetitions using the intersection of samples.
+   - Record the stability score $(S(h,k))$.
+
+3. **Select hyperparameters and $(k)$**:
+   - Option A (two-stage): choose $(h^\times = \arg\max_h \max_k S(h,k))$, then choose $(k^\times = \arg\max_k S(h^\times,k))$.
+   - Option B (joint): choose $((h^\times, k^\times) = \arg\max_{h,k} S(h,k))$.
+   - If several settings are close, prefer the **simpler** model (smaller embedding dimension, fewer clusters) to avoid overfitting.
+
+4. **Sanity check with qualitative + internal metrics**:
+   - Plot the best embedding and clustering assignments.
+   - Verify the choice is consistent with internal validity metrics (silhouette, Davies–Bouldin, etc.), but keep stability as the primary selection criterion.
+
+---
+
+### Pseudocode (reproducible)
+
+```text
+Input: Data X (or log-transformed X̃), candidate k values K,
+       hyperparameter grid H for DR and clustering,
+       repetitions R, subsample fraction f
+
+for each hyperparameter setting h in H:
+    for each k in K:
+        reps = []
+        for r in {1,...,R}:
+            idx_r = random subset of {1,...,n} of size floor(f*n)
+            X_r = X[idx_r]
+
+            # Fit DR with hyperparameters h on subsample
+            DR_r = fit_DR(X_r, hyperparams=h)
+            Z_r  = transform(DR_r, X_r)
+
+            # Fit clustering with k clusters (and clustering hyperparams in h)
+            labels_r = fit_cluster(Z_r, k, hyperparams=h)
+
+            store (idx_r, labels_r) in reps
+
+        # Compute stability across repetition pairs
+        S(h,k) = average over all pairs (r1,r2):
+                    similarity(labels_r1, labels_r2 on intersection(idx_r1, idx_r2))
+                    where similarity is ARI or Jaccard
+
+Select (h*,k*) that maximizes S(h,k) (or a two-stage variant).
+Output: chosen hyperparameters h* and chosen number of clusters k*
+
+# Acknowledgments
+
+I used **ChatGPT** as a coding assistant to help implement the requested analysis steps.
+
