@@ -1,0 +1,1054 @@
+---
+title: "Cloud Prediction"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+jupyter: python3
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+```{python}
+import warnings
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+from sklearn.model_selection import train_test_split, StratifiedKFold, GridSearchCV
+from sklearn.pipeline import Pipeline
+from sklearn.compose import ColumnTransformer
+from sklearn.preprocessing import StandardScaler
+from sklearn.impute import SimpleImputer
+from sklearn.metrics import (
+    accuracy_score, balanced_accuracy_score, precision_score, recall_score,
+    f1_score, roc_auc_score, matthews_corrcoef
+)
+from sklearn.linear_model import LogisticRegression
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.inspection import permutation_importance
+
+warnings.filterwarnings("ignore")
+sns.set_context("talk")
+plt.rcParams["figure.figsize"] = (8, 5)
+```
+
+```{python}
+RANDOM_STATE = 42
+np.random.seed(RANDOM_STATE)
+
+PROJECT_ROOT = Path.cwd()
+DATA_DIR = (PROJECT_ROOT / "data").resolve()
+
+# Update these names after you place the files in your data folder
+DATA_FILES = [
+    DATA_DIR / "image1.txt",
+    DATA_DIR / "image2.txt",
+    DATA_DIR / "image3.txt",
+]
+
+print("Project root:", PROJECT_ROOT)
+print("Data dir:", DATA_DIR)
+print("Files:")
+for f in DATA_FILES:
+    print(" -", f)
+```
+
+```{python}
+COLUMN_NAMES = [
+    "y", "x", "expert_label",
+    "NDAI", "SD", "CORR",
+    "DF", "CF", "BF", "AF", "AN"
+]
+
+def load_single_image(path, image_id):
+    df = pd.read_csv(path, sep=r"\s+", header=None, names=COLUMN_NAMES)
+    df["image_id"] = image_id
+    return df
+
+def load_all_images(file_list):
+    frames = []
+    for i, f in enumerate(file_list, start=1):
+        if f.exists():
+            frames.append(load_single_image(f, i))
+        else:
+            print(f"Missing file: {f}")
+    if not frames:
+        return pd.DataFrame(columns=COLUMN_NAMES + ["image_id"])
+    return pd.concat(frames, ignore_index=True)
+
+df = load_all_images(DATA_FILES)
+print("Shape:", df.shape)
+df.head()
+```
+
+```{python}
+if not df.empty:
+    display(df.describe().T)
+    print("\nExpert label counts:")
+    print(df["expert_label"].value_counts(dropna=False).sort_index())
+```
+
+# Explanatory Data Analysis
+
+## Problem 1. 
+
+For each of the three satellite images, plot the expert labels for the presence or absence
+of clouds as an image (i.e. using the provided x- and y-coordinates).
+
+```{python}
+from matplotlib.colors import ListedColormap, BoundaryNorm
+
+def make_image_grid(dfi, value_col):
+    img = dfi.pivot(index="y", columns="x", values=value_col)
+    img = img.sort_index(ascending=False)
+    return img
+
+def plot_label(df, save_path=None):
+    # Optional journal-style rcParams
+    plt.rcParams.update({
+        "font.family": "serif",
+        "font.size": 12,
+        "axes.titlesize": 13,
+        "axes.labelsize": 12,
+        "xtick.labelsize": 10,
+        "ytick.labelsize": 10,
+        "figure.dpi": 150,
+        "savefig.dpi": 600
+    })
+
+    image_ids = sorted(df["image_id"].unique())
+    n_img = len(image_ids)
+
+    fig, axes = plt.subplots(
+        1, n_img,
+        figsize=(5.2 * n_img, 4.8),
+        constrained_layout=True
+    )
+
+    if n_img == 1:
+        axes = [axes]
+
+    # Discrete colormap for labels: -1, 0, 1
+    # You can change these colors if you want
+    cmap = ListedColormap(["#3b4cc0", "#d9d9d9", "#b40426"])  
+    bounds = [-1.5, -0.5, 0.5, 1.5]
+    norm = BoundaryNorm(bounds, cmap.N)
+
+    im = None
+    for ax, image_id in zip(axes, image_ids):
+        dfi = df[df["image_id"] == image_id].copy()
+        img = make_image_grid(dfi, "expert_label")
+
+        im = ax.imshow(
+            img,
+            cmap=cmap,
+            norm=norm,
+            aspect="equal",
+            interpolation="none"
+        )
+
+        ax.set_title(f"Image {image_id}", pad=10)
+        ax.set_xlabel("x-coordinate")
+        ax.set_ylabel("y-coordinate")
+
+        # Cleaner ticks
+        ax.tick_params(direction="out", length=4, width=0.8)
+
+        # Thin border
+        for spine in ax.spines.values():
+            spine.set_linewidth(0.8)
+
+    # One shared colorbar for all panels
+    cbar = fig.colorbar(
+        im,
+        ax=axes,
+        fraction=0.025,
+        pad=0.02,
+        ticks=[-1, 0, 1]
+    )
+    cbar.ax.set_yticklabels(["Non-cloud", "Uncertain", "Cloud"])
+    cbar.set_label("Expert label", rotation=90)
+
+    if save_path is not None:
+        plt.savefig(save_path, bbox_inches="tight", dpi=600)
+
+    plt.show()
+
+plot_label(df, save_path="Fig1_expert_labels.png")
+```
+
+## Problem 2.
+
+Explore and discuss the following relationships, both visually and quantitatively:
+
+- The relationship between different radiances (AN, AF, BF, CF, DF)
+- The relationship between different engineered features (CORR, NDAI, and SD)
+- The relationship between the radiances and the engineered features
+
+**Discussion:**
+
+I explored the predictor relationships using Spearman correlation, which is suitable here because it measures monotone association and is less sensitive to nonlinearity than Pearson correlation.
+
+For the radiance variables, the results show a strong positive correlation structure overall. The highest correlations are between AN and AF (0.96) and AF and BF (0.94), followed by BF and CF (0.89). Even the weaker pairs remain positively associated, such as AN and DF (0.47). This indicates that the radiance channels are highly related and likely contain a considerable amount of overlapping information, especially for neighboring channels.
+
+For the engineered features, the strongest relationship is between NDAI and SD (0.82), suggesting that these two variables capture similar patterns. In contrast, CORR is only moderately related to NDAI (0.43) and SD (0.44), which implies that it may provide more distinct information. Thus, the engineered feature block is less redundant than the radiance block.
+
+For the relationship between radiances and engineered features, both NDAI and SD are generally negatively correlated with the radiance variables, with the strongest negative associations appearing for AN and AF, and much weaker relationships with DF. On the other hand, CORR shows weaker and less consistent association with the radiances, including a very small value for CF (0.05). Overall, this suggests that the engineered features are not simple copies of the radiances. Instead, NDAI and SD appear to summarize transformed information related to radiance intensity, while CORR seems to add a somewhat different type of information.
+
+```{python}
+radiance_features = ["AN", "AF", "BF", "CF", "DF"]
+engineered_features = ["NDAI", "CORR", "SD"]
+all_features = radiance_features + engineered_features
+
+target_col = "expert_label"
+
+print("Radiance:", radiance_features)
+print("Engineered:", engineered_features)
+print("All:", all_features)
+```
+
+```{python}
+def plot_corr_heatmap(df, cols, title, method="spearman"):
+    import numpy as np
+    import matplotlib.pyplot as plt
+    import seaborn as sns
+
+    corr = df[cols].corr(method=method)
+
+    plt.rcParams.update({
+        "font.family": "serif",
+        "font.size": 12,
+        "axes.titlesize": 13,
+        "axes.labelsize": 12,
+        "xtick.labelsize": 10,
+        "ytick.labelsize": 10,
+        "figure.dpi": 150,
+        "savefig.dpi": 600
+    })
+
+    fig, ax = plt.subplots(figsize=(6.8, 5.6))
+
+    sns.heatmap(
+        corr,
+        annot=True,
+        fmt=".2f",
+        cmap="coolwarm",
+        vmin=-1,
+        vmax=1,
+        center=0,
+        square=True,
+        linewidths=0.6,
+        linecolor="white",
+        cbar_kws={
+            "shrink": 0.9,
+            "aspect": 25,
+            "pad": 0.02,
+            "label": f"{method.capitalize()} correlation"
+        },
+        annot_kws={
+            "size": 10
+        },
+        ax=ax
+    )
+
+    ax.set_title(f"{title}", pad=12)
+    ax.set_xticklabels(ax.get_xticklabels(), rotation=45, ha="right")
+    ax.set_yticklabels(ax.get_yticklabels(), rotation=0)
+
+    # Clean frame
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+
+    plt.tight_layout()
+    plt.show()
+
+if not df.empty:
+    plot_corr_heatmap(df, radiance_features, "Radiance features")
+    plot_corr_heatmap(df, engineered_features, "Engineered features")
+    plot_corr_heatmap(df, all_features, "All predictors")
+```
+
+```{python}
+def sample_for_plot(dfi, n=3000, random_state=RANDOM_STATE):
+    if len(dfi) <= n:
+        return dfi.copy()
+    return dfi.sample(n=n, random_state=random_state)
+
+
+def pairplot(data, vars_list, title=None):
+    import matplotlib.pyplot as plt
+    import seaborn as sns
+
+    plt.rcParams.update({
+        "font.family": "serif",
+        "font.size": 11,
+        "axes.titlesize": 12,
+        "axes.labelsize": 11,
+        "xtick.labelsize": 9,
+        "ytick.labelsize": 9,
+        "figure.dpi": 150,
+        "savefig.dpi": 600
+    })
+
+    g = sns.pairplot(
+        data[vars_list],
+        corner=True,
+        diag_kind="kde",
+        plot_kws={
+            "s": 14,
+            "alpha": 0.45,
+            "linewidth": 0
+        },
+        diag_kws={
+            "fill": True,
+            "linewidth": 1.2
+        },
+        height=2.2
+    )
+
+    # Clean axes and improve readability
+    for ax_row in g.axes:
+        if ax_row is None:
+            continue
+        for ax in ax_row:
+            if ax is None:
+                continue
+            ax.tick_params(direction="out", length=3.5, width=0.8)
+            for spine in ax.spines.values():
+                spine.set_linewidth(0.8)
+
+    if title is not None:
+        g.fig.suptitle(title, y=1.02, fontsize=14)
+
+    g.fig.subplots_adjust(top=0.95, wspace=0.08, hspace=0.08)
+    plt.show()
+```
+
+```{python}
+dplot = sample_for_plot(df, n=2000)
+pairplot(dplot, radiance_features, title="Pairwise relationships among radiance features")
+```
+
+```{python}
+pairplot(dplot, engineered_features, title="Pairwise relationships among engineered features")
+```
+
+```{python}
+pairplot(dplot, all_features, title="Pairwise relationships among all predictors")
+```
+
+## Problem 3.
+
+Explore and discuss the relationship between the expert cloud labels and each predictor
+feature (i.e., radiances and engineered features), both visually and quantitatively.
+
+**Discussion:**
+
+To understand how the predictors relate to the expert cloud labels, I examined the features both visually and quantitatively. I used the boxplots to compare the distributions across the expert labels, and I also looked at class summaries and standardized mean differences for the binary cloud versus non-cloud comparison.
+
+Overall, the results show that several features clearly separate the two classes. Among the engineered features, **NDAI** shows the strongest relationship with the cloud labels. Its standardized mean difference is about **2.39**, which is much larger than the other features. This indicates a very strong shift between cloud and non-cloud pixels. In the summary table, the mean NDAI is about **-0.26** for non-cloud pixels and about **1.95** for cloud pixels, which confirms a strong difference between the two groups. **CORR** also shows a clear positive shift from non-cloud to cloud pixels, with a standardized mean difference of about **1.35**. **SD** is also useful, although its separation is weaker than NDAI and CORR.
+
+For the radiance variables, the relationships are also meaningful, but their direction is different. The radiance values **AN, AF, BF, and CF** are generally lower for cloud pixels than for non-cloud pixels, which is reflected in their negative standardized mean differences. Among these, **AF** and **AN** show relatively strong separation, followed by **BF** and **CF**. In contrast, **DF** has almost no separation between the two classes, with a standardized mean difference very close to zero. This suggests that DF by itself is not very informative for distinguishing cloud from non-cloud in this dataset.
+
+Visually, the boxplots are consistent with these quantitative results. The cloud and non-cloud groups show noticeable shifts for NDAI, CORR, and several of the radiance variables. At the same time, there is still some overlap between the distributions, which suggests that no single feature is perfect on its own. This supports the idea that a classifier should benefit from using multiple predictors together rather than relying on only one feature.
+
+In summary, the strongest individual predictor appears to be **NDAI**, followed by **CORR**, while **AN**, **AF**, **BF**, and **CF** also provide useful signal. **DF** appears much less informative than the others. These results support the use of both radiance and engineered features in the later prediction modeling stage.
+
+```{python}
+df_eda = df.copy()
+
+df_binary = df[df["expert_label"].isin([-1, 1])].copy()
+df_binary["cloud_binary"] = (df_binary["expert_label"] == 1).astype(int)
+
+print("All rows:", len(df))
+print("Confidently labeled rows:", len(df_binary))
+print(df_binary["cloud_binary"].value_counts(dropna=False))
+```
+
+```{python}
+def boxplot_by_label(df, feature_list, label_col="expert_label"):
+    import matplotlib.pyplot as plt
+    import seaborn as sns
+
+    plt.rcParams.update({
+        "font.family": "serif",
+        "font.size": 11,
+        "axes.titlesize": 12,
+        "axes.labelsize": 11,
+        "xtick.labelsize": 10,
+        "ytick.labelsize": 10,
+        "figure.dpi": 150,
+        "savefig.dpi": 600
+    })
+
+    fig, axes = plt.subplots(
+        len(feature_list), 1,
+        figsize=(7.2, 2.8 * len(feature_list)),
+        constrained_layout=True
+    )
+
+    if len(feature_list) == 1:
+        axes = [axes]
+
+    order = sorted(df[label_col].dropna().unique())
+
+    for ax, feat in zip(axes, feature_list):
+        sns.boxplot(
+            data=df,
+            x=label_col,
+            y=feat,
+            order=order,
+            width=0.6,
+            fliersize=2.5,
+            linewidth=1.0,
+            ax=ax
+        )
+
+        ax.set_title(f"{feat}", pad=8)
+        ax.set_xlabel("Expert label")
+        ax.set_ylabel(feat)
+
+        # cleaner ticks
+        ax.tick_params(direction="out", length=3.5, width=0.8)
+
+        # light horizontal grid only
+        ax.grid(axis="y", linestyle="--", alpha=0.3)
+        ax.set_axisbelow(True)
+
+        # cleaner frame
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        ax.spines["left"].set_linewidth(0.8)
+        ax.spines["bottom"].set_linewidth(0.8)
+
+        # optional nicer tick labels if your labels are -1, 0, 1
+        if set(order).issubset({-1, 0, 1}):
+            mapping = {-1: "Non-cloud", 0: "Uncertain", 1: "Cloud"}
+            ax.set_xticklabels([mapping[v] for v in order])
+
+    plt.show()
+
+if not df.empty:
+    boxplot_by_label(df_eda, all_features)
+```
+
+```{python}
+if not df_binary.empty:
+    summary = df_binary.groupby("cloud_binary")[all_features].agg(["mean", "std", "median"])
+    display(summary)
+```
+
+```{python}
+def standardized_mean_difference(df, feat, y="cloud_binary"):
+    g0 = df[df[y] == 0][feat].dropna()
+    g1 = df[df[y] == 1][feat].dropna()
+    n0, n1 = len(g0), len(g1)
+    s0, s1 = g0.std(ddof=1), g1.std(ddof=1)
+    pooled = np.sqrt(((n0 - 1) * s0**2 + (n1 - 1) * s1**2) / (n0 + n1 - 2))
+    return (g1.mean() - g0.mean()) / pooled if pooled > 0 else np.nan
+
+if not df_binary.empty:
+    smd = pd.Series({feat: standardized_mean_difference(df_binary, feat) for feat in all_features})
+    display(smd.sort_values(key=np.abs, ascending=False).rename("std_mean_diff"))
+```
+
+# Prediction Modeling
+
+## Problem 4. 
+
+Given the expert labels of (+1 = cloud, -1 = not cloud, 0 = uncertain), there are many
+potential ways to formulate your prediction task. For example, one could formulate
+this as a multi-class classification problem or transform this problem into a binary classification
+problem. Clearly formulate and define your prediction problem. Justify your
+choice. (Note: you may choose to revisit or modify this formulation after preliminary
+prediction modeling.)
+
+**Discussion**
+
+I formulated this problem as a **binary classification task**, where the goal is to predict whether a pixel corresponds to **cloud** or **not cloud**. In the original expert labels, **+1** represents cloud, **-1** represents not cloud, and **0** represents uncertain. For the main prediction analysis, I used only the confidently labeled pixels and converted the labels into a binary response:
+- **cloud = 1**
+- **not cloud = 0**
+
+I chose this formulation because it matches the main scientific objective more directly. The scientists are mainly interested in identifying cloud versus non-cloud pixels, so a binary classifier is a natural and interpretable choice. In contrast, treating the problem as a three-class classification problem would force the model to learn “uncertain” as if it were a stable physical class, even though uncertain pixels likely represent ambiguity, boundary effects, or labeling difficulty rather than a clearly separate category.
+
+Another reason for this choice is that it leads to a cleaner evaluation. For cloud and non-cloud pixels, the target is well-defined, so classification metrics such as accuracy, balanced accuracy, F1 score, and ROC AUC can be interpreted directly. If the uncertain pixels were included as a third class, the meaning of errors would be less clear, and the problem itself would become different from the main cloud detection objective.
+
+Therefore, I treated the uncertain pixels as observations that are not used in the main supervised binary training step. This gives a clear and consistent prediction problem while still allowing the later ACMS 60876 discussion to consider how uncertain pixels could be incorporated through a semi-supervised approach.
+
+## Problem 5.
+
+Perform data splitting. Detail your data splitting scheme carefully and justify your
+choices. Be sure to include sufficient details so that a general reader can reproduce
+your analysis.
+
+**Discussion**
+
+For data splitting, I first restricted the analysis to the confidently labeled pixels, since the prediction problem was defined as a binary classification task. This resulted in a dataset with **208,061** labeled observations, of which **127,080** were non-cloud and **80,981** were cloud pixels. Because the two classes are not perfectly balanced, I used a **stratified train/test split** so that the class proportions would be preserved in both the training and testing sets.
+
+The main split was:
+- **75% training**
+- **25% testing**
+
+and it was carried out with a fixed random seed so that the results are reproducible. Stratification was important here because it prevents one split from having too many or too few cloud pixels relative to the other, which would make model evaluation less stable and less comparable.
+
+At the same time, this problem has an important complication: the observations are pixels from only three satellite images, and nearby pixels in the same image are spatially related. This means that a random pixel-level split may be somewhat optimistic, because the model can see pixels in training that are very similar to pixels in the test set. For this reason, I also performed a **leave-one-image-out** evaluation later in the notebook to better assess how well the model generalizes to an entirely unseen image.
+
+Therefore, my splitting strategy has two parts. The first is a standard stratified train/test split, which is useful for model development and comparison across methods. The second is the leave-one-image-out analysis, which provides a stronger assessment of image-level generalization. Together, these two approaches give both a practical modeling workflow and a more realistic view of performance on new satellite images.
+
+```{python}
+model_df = df_binary.copy()
+
+X = model_df[all_features].copy()
+y = model_df["cloud_binary"].copy()
+groups = model_df["image_id"].copy()
+
+X_train, X_test, y_train, y_test, g_train, g_test = train_test_split(
+    X, y, groups,
+    test_size=0.25,
+    stratify=y,
+    random_state=RANDOM_STATE
+)
+
+print("Train:", X_train.shape)
+print("Test:", X_test.shape)
+print("\nTrain class balance:")
+print(y_train.value_counts(normalize=True))
+print("\nTest class balance:")
+print(y_test.value_counts(normalize=True))
+```
+
+## Problem 6.
+
+Choose at least two classification models to build for your formulated prediction problem.
+At least one of your classification models needs to require hyperparameter tuning.
+For each of these models,
+
+(a) Provide a brief description of the classifier.
+
+(b) State the assumptions of the classification model (if any), and if applicable, investigate
+whether the model assumptions are reasonable for the given data.
+
+(c) Fit the model (i) using only the radiance-based features, (ii) using only the engineered
+features (i.e., NDAI, CORR, and SD), and (iii) using both the radiancebased
+and the engineered features.
+
+* If hyperparameter tuning is needed, be sure to tune these hyperparameters
+carefully. Clearly detail how you tuned these hyperparameters, and justify
+this choice. In addition, document the grid of hyperparameters that you
+searched over. If there are additional model hyperparameters that were not
+tuned, please also make sure to document the fixed values for these hyperparameters.
+(Remember to include sufficient information so that your analysis
+can be easily reproduced from reading the text.) Finally, document
+the best tuned hyperparameters and include relevant hyperparameter tuning
+plots (e.g., the cross-validation error plot).
+
+(d) Assess the fit of the (tuned) models using at least two different evaluation metrics.
+Discuss why the metrics you’ve chosen are appropriate for your problem.
+
+**Discussion**
+
+For prediction modeling, I considered two classifiers: **logistic regression** and **random forest**. Logistic regression was used as a simple and interpretable baseline, while random forest was used as a more flexible nonlinear model that can capture interactions and more complex decision boundaries.
+
+For **logistic regression**, the main assumption is that the predictors are related to the log-odds of the binary response in an approximately linear way. This model also assumes that the observations are independent, although in this problem that assumption is not fully satisfied because nearby pixels within the same image are spatially related. In addition, because several predictors are correlated, especially the radiance variables, the coefficient estimates may be somewhat unstable. Still, logistic regression is a useful baseline because it is easy to interpret and fast to fit.
+
+For **random forest**, the model does not require a linear relationship between the predictors and the response. It can capture nonlinear effects and interactions automatically, which makes it attractive for this problem. Its main concern is not a strict distributional assumption, but rather the possibility of overfitting if the trees are too deep or the tuning is not done carefully. This is why hyperparameter tuning is important for the random forest model.
+
+I fit both classifiers using three feature sets:  
+1. **radiance only**,  
+2. **engineered features only**, and  
+3. **all features together**.
+
+For random forest, I tuned the model over the following grid:
+- `n_estimators`: 100, 300  
+- `max_depth`: None, 5, 10, 20  
+- `min_samples_split`: 2, 10, 25  
+- `min_samples_leaf`: 1, 5, 10  
+- `max_features`: `"sqrt"`, `0.5`
+
+The tuning was done using cross-validation on the training set, and model performance was then evaluated on the held-out test set. I focused mainly on **balanced accuracy**, **F1 score**, and **ROC AUC**, since the classes are somewhat imbalanced and I wanted metrics that reflect both class-wise performance and overall discrimination ability.
+
+The results show a clear pattern. The **random forest with all features** performed best overall, with:
+- **accuracy = 0.9616**
+- **balanced accuracy = 0.9625**
+- **F1 = 0.9514**
+- **ROC AUC = 0.9932**
+
+This was the strongest result among all fitted models. The next best models were also random forest models, using either the radiance-only or engineered-only features. This indicates that random forest benefited from the nonlinear structure of the problem and that combining the two feature groups gave the model the richest information.
+
+For logistic regression, the best performance came from the **engineered-only** feature set, followed very closely by the **all-features** version. The radiance-only logistic regression model performed noticeably worse, especially in recall balance and overall discrimination. This suggests that the engineered features are particularly helpful for a linear classifier, likely because they summarize the cloud signal in a more direct way.
+
+Overall, these results suggest two main points. First, the **engineered features are highly useful**, even when used alone. Second, the **best overall model is random forest with all predictors**, which indicates that the final classification boundary is not purely linear and that combining radiance and engineered information leads to the strongest predictive performance.
+
+```{python}
+feature_sets = {
+    "radiance_only": radiance_features,
+    "engineered_only": engineered_features,
+    "all_features": all_features,
+}
+```
+
+```{python}
+def build_preprocessor(feature_names):
+    return ColumnTransformer(
+        transformers=[
+            ("num", Pipeline([
+                ("imputer", SimpleImputer(strategy="median")),
+                ("scaler", StandardScaler())
+            ]), feature_names)
+        ],
+        remainder="drop"
+    )
+
+def get_logistic_pipeline(feature_names):
+    return Pipeline([
+        ("prep", build_preprocessor(feature_names)),
+        ("model", LogisticRegression(max_iter=2000, random_state=RANDOM_STATE))
+    ])
+```
+
+```{python}
+def get_rf_pipeline(feature_names):
+    return Pipeline([
+        ("prep", ColumnTransformer(
+            transformers=[
+                ("num", Pipeline([
+                    ("imputer", SimpleImputer(strategy="median"))
+                ]), feature_names)
+            ],
+            remainder="drop"
+        )),
+        ("model", RandomForestClassifier(random_state=RANDOM_STATE, n_jobs=-1))
+    ])
+
+rf_param_grid = {
+    "model__n_estimators": [100, 300],
+    "model__max_depth": [None, 5, 10, 20],
+    "model__min_samples_split": [2, 10, 25],
+    "model__min_samples_leaf": [1, 5, 10],
+    "model__max_features": ["sqrt", 0.5]
+}
+rf_param_grid
+```
+
+```{python}
+cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
+
+def evaluate_predictions(y_true, y_pred, y_prob=None):
+    out = {
+        "accuracy": accuracy_score(y_true, y_pred),
+        "balanced_accuracy": balanced_accuracy_score(y_true, y_pred),
+        "f1": f1_score(y_true, y_pred),
+        "precision": precision_score(y_true, y_pred),
+        "recall": recall_score(y_true, y_pred),
+        "mcc": matthews_corrcoef(y_true, y_pred),
+    }
+    if y_prob is not None:
+        try:
+            out["roc_auc"] = roc_auc_score(y_true, y_prob)
+        except Exception:
+            out["roc_auc"] = np.nan
+    else:
+        out["roc_auc"] = np.nan
+    return out
+
+results = []
+best_objects = {}
+
+for fs_name, fs_cols in feature_sets.items():
+    print(f"\n=== Feature set: {fs_name} ===")
+
+    Xtr = X_train[fs_cols].copy()
+    Xte = X_test[fs_cols].copy()
+
+    # Logistic regression
+    logit = get_logistic_pipeline(fs_cols)
+    logit.fit(Xtr, y_train)
+    yhat = logit.predict(Xte)
+    yprob = logit.predict_proba(Xte)[:, 1]
+    results.append({
+        "model": "logistic_regression",
+        "feature_set": fs_name,
+        **evaluate_predictions(y_test, yhat, yprob)
+    })
+    best_objects[("logistic_regression", fs_name)] = logit
+
+    # Random forest with CV tuning
+    rf_grid = GridSearchCV(
+        estimator=get_rf_pipeline(fs_cols),
+        param_grid=rf_param_grid,
+        scoring="balanced_accuracy",
+        cv=cv,
+        n_jobs=-1,
+        refit=True,
+        return_train_score=True
+    )
+    rf_grid.fit(Xtr, y_train)
+    yhat = rf_grid.predict(Xte)
+    yprob = rf_grid.predict_proba(Xte)[:, 1]
+    results.append({
+        "model": "random_forest",
+        "feature_set": fs_name,
+        **evaluate_predictions(y_test, yhat, yprob)
+    })
+    best_objects[("random_forest", fs_name)] = rf_grid
+
+results_df = pd.DataFrame(results).sort_values(
+    by=["balanced_accuracy", "f1", "roc_auc"],
+    ascending=False
+)
+
+results_df
+```
+
+```{python}
+def show_rf_cv_results(grid_obj):
+    cvres = pd.DataFrame(grid_obj.cv_results_).sort_values("mean_test_score", ascending=False)
+    cols = [c for c in cvres.columns if c.startswith("param_")] + ["mean_test_score", "std_test_score"]
+    return cvres[cols].head(15)
+```
+
+```{python}
+show_rf_cv_results(best_objects[("random_forest", "all_features")])
+```
+
+## Problem 7:
+
+Identify your best model(s). Justify why you believe this is your best model(s).
+
+**Discussion**
+
+Based on the held-out test set results, the **best overall model** is the **random forest using all features**. This model achieved the strongest performance across all of the reported metrics:
+- **accuracy = 0.9616**
+- **balanced accuracy = 0.9625**
+- **F1 = 0.9514**
+- **ROC AUC = 0.9932**
+
+These results are better than all other fitted models, including both logistic regression and the other random forest variants.
+
+I believe this is the best model for two main reasons. First, it gives the highest predictive performance overall. Second, it uses both the radiance variables and the engineered features together, which appears to provide the richest information. Earlier exploratory analysis showed that the radiances are strongly related to one another, while the engineered features, especially NDAI and CORR, add important additional signal. The best model is therefore the one that combines both sources of information rather than relying on only one group.
+
+Comparing the models also gives insight into the structure of the problem. Logistic regression performed reasonably well, especially with the engineered features, but it was still clearly worse than random forest. This suggests that the decision boundary is not purely linear and that nonlinear relationships or interactions among the predictors are important. Random forest is able to capture this additional structure, which likely explains its superior performance.
+
+Among the random forest models, the all-features version performed better than either the radiance-only or engineered-only versions. This supports the idea that neither feature group is fully sufficient by itself, even though each one contains useful predictive information. The best results come from using them together.
+
+For these reasons, I selected **random forest with all predictors** as the final best model. It provides the strongest quantitative performance and is also consistent with the earlier exploratory findings about complementary information across the predictor groups.
+
+```{python}
+if not results_df.empty:
+    display(results_df)
+    best_row = results_df.iloc[0]
+    print("Best candidate:")
+    display(best_row)
+```
+
+## Problem 8:
+
+For your best model(s), perform some post-hoc exploratory data analysis. Using visual
+and quantitative evidence, do you notice any patterns in the misclassification errors?
+Do you notice higher rates of misclassification in particular regions, or in specific ranges
+of feature values?
+
+**Discussion**
+
+For the best model, which was the **random forest using all features**, I examined the misclassification errors both quantitatively and visually. The overall error rate on the test set was about **3.84%**, which is low and consistent with the strong predictive performance seen earlier. However, the errors were not distributed uniformly across the three images.
+
+When I looked at the error rate by image, I found:
+- **Image 1:** 0.0460  
+- **Image 2:** 0.0175  
+- **Image 3:** 0.0596  
+
+This shows that **Image 2** was the easiest for the model, while **Image 3** was the most difficult. **Image 1** was in between, but still noticeably harder than Image 2. So even though the model performs well overall, its error rate depends on the image structure.
+
+The spatial error maps also show that the mistakes are not random. In all three images, the misclassified pixels tend to appear in specific regions rather than being spread evenly everywhere. In particular, many of the errors are concentrated near more complex or transition-like areas, where the cloud structure changes more abruptly. This is especially visible in Images 1 and 3, where clusters of errors appear around certain bands, boundaries, or smaller disconnected regions. In contrast, Image 2 has relatively few errors overall, with mistakes concentrated in a smaller number of localized regions.
+
+I also compared feature values for correctly and incorrectly classified observations. The boxplots suggest that the misclassified points often lie in more overlapping ranges of the predictors. For the radiance variables, the incorrectly classified pixels tend to have values between the clearer cloud and non-cloud ranges, which makes them harder to separate. A similar pattern appears for the engineered features. In particular, **NDAI**, **CORR**, and **SD** still show separation between correct and incorrect predictions, but the misclassified cases appear to fall more often in intermediate or ambiguous regions of feature space.
+
+These results suggest that the model is making most of its mistakes on pixels that are inherently harder to classify, either because they are close to spatial boundaries or because their predictor values are less clearly associated with one class. Therefore, the errors seem to reflect genuine ambiguity in the data rather than random model failure.
+
+Overall, the post-hoc analysis shows that the model is strong, but its remaining errors are concentrated in more difficult spatial regions and in less clearly separated feature ranges. This is useful because it suggests that future improvements would likely come from better handling of boundary-like pixels or image-specific variation rather than from broad changes to the whole model.
+
+```{python}
+chosen_key = None
+if not results_df.empty:
+    chosen_key = (results_df.iloc[0]["model"], results_df.iloc[0]["feature_set"])
+    print("Chosen key:", chosen_key)
+
+best_model = best_objects.get(chosen_key, None)
+best_feature_cols = feature_sets[chosen_key[1]] if chosen_key else all_features
+
+if best_model is not None:
+    Xte_best = X_test[best_feature_cols].copy()
+    yhat_best = best_model.predict(Xte_best)
+    yprob_best = best_model.predict_proba(Xte_best)[:, 1]
+
+    error_df = model_df.loc[X_test.index, ["image_id", "x", "y"] + all_features].copy()
+    error_df["y_true"] = y_test.values
+    error_df["y_pred"] = yhat_best
+    error_df["y_prob"] = yprob_best
+    error_df["is_error"] = (error_df["y_true"] != error_df["y_pred"]).astype(int)
+    display(error_df.head())
+```
+
+```{python}
+if best_model is not None:
+    print("Overall error rate:", error_df["is_error"].mean())
+    print("\nError rate by image:")
+    display(error_df.groupby("image_id")["is_error"].mean())
+```
+
+```{python}
+def plot_spatial_errors_for_image(error_df, image_id):
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import ListedColormap, BoundaryNorm
+
+    plt.rcParams.update({
+        "font.family": "serif",
+        "font.size": 11,
+        "axes.titlesize": 12,
+        "axes.labelsize": 11,
+        "xtick.labelsize": 10,
+        "ytick.labelsize": 10,
+        "figure.dpi": 150,
+        "savefig.dpi": 600
+    })
+
+    dfi = error_df[error_df["image_id"] == image_id].copy()
+    if dfi.empty:
+        return
+
+    fig, ax = plt.subplots(figsize=(6.8, 5.4))
+
+    cmap = ListedColormap(["#bdbdbd", "#d7301f"])   # correct, error
+    norm = BoundaryNorm([-0.5, 0.5, 1.5], cmap.N)
+
+    sc = ax.scatter(
+        dfi["x"],
+        dfi["y"],
+        c=dfi["is_error"],
+        cmap=cmap,
+        norm=norm,
+        s=10,
+        linewidths=0,
+        alpha=0.9
+    )
+
+    ax.invert_yaxis()
+    ax.set_title(f"Misclassification map - Image {image_id}", pad=10)
+    ax.set_xlabel("x-coordinate")
+    ax.set_ylabel("y-coordinate")
+    ax.set_aspect("equal")
+
+    ax.tick_params(direction="out", length=3.5, width=0.8)
+
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.spines["left"].set_linewidth(0.8)
+    ax.spines["bottom"].set_linewidth(0.8)
+
+    cbar = fig.colorbar(sc, ax=ax, fraction=0.04, pad=0.03, ticks=[0, 1])
+    cbar.ax.set_yticklabels(["Correct", "Misclassified"])
+    cbar.set_label("Prediction outcome")
+
+    plt.tight_layout()
+    plt.show()
+```
+
+```{python}
+if best_model is not None:
+    for image_id in sorted(error_df["image_id"].unique()):
+        plot_spatial_errors_for_image(error_df, image_id)
+```
+
+```{python}
+if best_model is not None:
+    long_err = error_df.melt(
+        id_vars=["image_id", "x", "y", "y_true", "y_pred", "y_prob", "is_error"],
+        value_vars=all_features,
+        var_name="feature",
+        value_name="value"
+    )
+
+    plt.rcParams.update({
+        "font.family": "serif",
+        "font.size": 11,
+        "axes.titlesize": 12,
+        "axes.labelsize": 11,
+        "xtick.labelsize": 10,
+        "ytick.labelsize": 10,
+        "figure.dpi": 150,
+        "savefig.dpi": 600
+    })
+
+    # Optional nicer labels for legend
+    long_err["Prediction outcome"] = long_err["is_error"].map({
+        0: "Correct",
+        1: "Misclassified"
+    })
+
+    fig, ax = plt.subplots(figsize=(9.5, 5.8))
+
+    sns.boxplot(
+        data=long_err,
+        x="feature",
+        y="value",
+        hue="Prediction outcome",
+        width=0.65,
+        fliersize=2.5,
+        linewidth=1.0,
+        ax=ax
+    )
+
+    ax.set_title("Feature values for correct vs. incorrect predictions", pad=10)
+    ax.set_xlabel("Feature")
+    ax.set_ylabel("Feature value")
+
+    ax.tick_params(axis="x", rotation=35)
+    for label in ax.get_xticklabels():
+        label.set_horizontalalignment("right")
+
+    ax.grid(axis="y", linestyle="--", alpha=0.3)
+    ax.set_axisbelow(True)
+
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.spines["left"].set_linewidth(0.8)
+    ax.spines["bottom"].set_linewidth(0.8)
+
+    ax.legend(title="", frameon=False, loc="best")
+
+    plt.tight_layout()
+    plt.show()
+```
+
+## Problem 9.
+
+How well do you think your model would perform on other Terra satellite images that
+the model has not yet seen? Provide a quantitative measure for this generalization
+performance of your model development pipeline.
+
+**Discussion**
+
+To assess how well the modeling pipeline would generalize to new Terra satellite images, I used a **leave-one-image-out** evaluation. This is a stronger assessment of generalization than a random pixel split, because it tests the model on an entirely unseen image rather than on pixels that may still be spatially similar to those used in training.
+
+I evaluated both **logistic regression** and **random forest** using all features. For logistic regression, the leave-one-image-out results were:
+
+- **Image 1 held out:**  
+  accuracy = 0.8644, balanced accuracy = 0.8058, F1 = 0.7397, ROC AUC = 0.9237
+
+- **Image 2 held out:**  
+  accuracy = 0.9305, balanced accuracy = 0.9314, F1 = 0.9290, ROC AUC = 0.9553
+
+- **Image 3 held out:**  
+  accuracy = 0.7698, balanced accuracy = 0.7395, F1 = 0.6706, ROC AUC = 0.8885
+
+These results show that logistic regression generalizes reasonably well overall, although performance still varies by image. Image 2 is clearly the easiest case, while Image 3 is the most difficult.
+
+For random forest, the leave-one-image-out results were:
+
+- **Image 1 held out:**  
+  accuracy = 0.8993, balanced accuracy = 0.8673, F1 = 0.8195, ROC AUC = 0.9610
+
+- **Image 2 held out:**  
+  accuracy = 0.9027, balanced accuracy = 0.9037, F1 = 0.9010, ROC AUC = 0.9576
+
+- **Image 3 held out:**  
+  accuracy = 0.4578, balanced accuracy = 0.5305, F1 = 0.5477, ROC AUC = 0.5632
+
+This is an important result. Although random forest was the best model on the standard held-out test split, its leave-one-image-out performance is much less stable. It performs well on Images 1 and 2, but performs very poorly when Image 3 is held out. This suggests that the random forest model may be fitting image-specific structure more strongly and may not transfer as reliably to a completely new image.
+
+In contrast, logistic regression has weaker performance on the standard test split, but its leave-one-image-out results are more stable across the three images. Therefore, the answer to the generalization question depends on what is meant by “best.” If the goal is the highest performance on a random held-out test set, then random forest with all features is the best model. However, if the goal is **more stable performance on completely unseen images**, then logistic regression may be the more reliable choice.
+
+Overall, the leave-one-image-out analysis shows that the standard train/test split was somewhat optimistic, especially for the random forest model. This is not surprising, since pixels from the same images share spatial structure. Therefore, the leave-one-image-out results provide a more realistic estimate of expected performance on a new Terra image.
+
+```{python}
+def leave_one_image_out_evaluation(df_binary, feature_cols, model_type="logistic_regression"):
+    image_ids = sorted(df_binary["image_id"].unique())
+    rows = []
+
+    for holdout_image in image_ids:
+        train_df = df_binary[df_binary["image_id"] != holdout_image].copy()
+        test_df = df_binary[df_binary["image_id"] == holdout_image].copy()
+
+        Xtr = train_df[feature_cols]
+        ytr = train_df["cloud_binary"]
+        Xte = test_df[feature_cols]
+        yte = test_df["cloud_binary"]
+
+        if model_type == "logistic_regression":
+            model = get_logistic_pipeline(feature_cols)
+            model.fit(Xtr, ytr)
+        elif model_type == "random_forest":
+            best_rf = best_objects[("random_forest", "all_features")]
+            best_pipe = best_rf.best_estimator_
+            rf_params = best_pipe.named_steps["model"].get_params()
+            model = Pipeline([
+                ("prep", ColumnTransformer(
+                    transformers=[
+                        ("num", Pipeline([
+                            ("imputer", SimpleImputer(strategy="median"))
+                        ]), feature_cols)
+                    ],
+                    remainder="drop"
+                )),
+                ("model", RandomForestClassifier(**rf_params))
+            ])
+            model.fit(Xtr, ytr)
+        else:
+            raise ValueError("Unknown model type")
+
+        yhat = model.predict(Xte)
+        yprob = model.predict_proba(Xte)[:, 1]
+        rows.append({
+            "holdout_image": holdout_image,
+            "model": model_type,
+            **evaluate_predictions(yte, yhat, yprob)
+        })
+
+    return pd.DataFrame(rows)
+```
+
+```{python}
+loo_logit = leave_one_image_out_evaluation(df_binary, all_features, "logistic_regression")
+loo_logit
+```
+
+```{python}
+loo_rf = leave_one_image_out_evaluation(df_binary, all_features, "random_forest")
+loo_rf
+```
+
+## Problem 10. 
+
+For ACMS 60876 students only: Suppose that the scientists want two things: (1) they
+want you to build a binary classifier, which labels each pixel as either cloud or not cloud,
+and (2) they want you to use all of the pixels (cloud, not cloud, and uncertain pixels)
+in the training process. Sketch an analysis plan which meets both requirements. You
+do not need to implement or carry out your plan. (Hint: ideas from semi-supervised
+learning may be helpful.)
+
+**Discussion**
+
+If the scientists want both a **binary classifier** and the use of **all pixels**, including uncertain pixels, then I would propose a **semi-supervised learning** strategy.
+
+The key idea is to keep the final prediction task binary:
+- **cloud**
+- **not cloud**
+
+but to treat the uncertain pixels as **unlabeled observations** rather than forcing them into a third supervised class. In this setup, the confidently labeled cloud and non-cloud pixels would be used as the labeled training data, while the uncertain pixels would still contribute information about the feature distribution and decision boundary.
+
+A practical analysis plan would be as follows. First, I would train an initial binary classifier using only the confidently labeled cloud and non-cloud pixels. Then I would use this fitted model to obtain predicted probabilities for the uncertain pixels. Next, I would incorporate the uncertain pixels through a semi-supervised procedure, such as:
+- **self-training**, where only the uncertain pixels with very confident predicted labels are added back into the training set as pseudo-labeled data, or
+- **label propagation / label spreading**, where information from the labeled pixels is spread to nearby unlabeled pixels in feature space.
+
+This approach satisfies both requirements. The final model still produces a binary output, but the uncertain pixels are used during training to help refine the separation between cloud and non-cloud. This is more appropriate than treating uncertain pixels as a fixed third class, because uncertainty likely reflects ambiguity or transition regions rather than a true separate category.
+
+Evaluation should still be performed only on confidently labeled held-out data, since those are the only observations with a clear ground-truth binary label. This would allow a fair comparison between the semi-supervised approach and the original fully supervised binary classifier.
+
+Overall, a semi-supervised framework is the most natural way to use all pixels while preserving the binary cloud detection objective.
+
