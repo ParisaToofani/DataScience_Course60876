@@ -4,14 +4,13 @@ import argparse
 import sys
 from pathlib import Path
 
-# Make lab4/python importable
 THIS_FILE = Path(__file__).resolve()
 LAB4_ROOT = THIS_FILE.parents[1]
 PYTHON_DIR = LAB4_ROOT / "python"
 if str(PYTHON_DIR) not in sys.path:
     sys.path.insert(0, str(PYTHON_DIR))
 
-from cv_utils import (  # noqa: E402
+from cv_utils_rf import (  # noqa: E402
     ALL_FEATURES,
     describe_setup,
     prepare_binary_data,
@@ -21,7 +20,7 @@ from cv_utils import (  # noqa: E402
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run manual K-fold CV for Lab 4.")
+    parser = argparse.ArgumentParser(description="Run manual 3-fold CV for Lab 4 using random forest.")
     parser.add_argument("--mode", choices=["sequential", "parallel"], required=True)
     parser.add_argument("--data-dir", default=str(LAB4_ROOT / "data"))
     parser.add_argument("--workers", type=int, default=3)
@@ -31,7 +30,7 @@ def main() -> None:
     df = prepare_binary_data(data_dir=data_dir, feature_cols=ALL_FEATURES)
 
     print("=" * 72)
-    print("LAB 4 MANUAL CROSS-VALIDATION RUN")
+    print("LAB 4 MANUAL CROSS-VALIDATION RUN (RANDOM FOREST)")
     print("=" * 72)
     print(describe_setup())
     print(f"Data directory: {data_dir}")

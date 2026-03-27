@@ -1,0 +1,14 @@
+name: dsip
+channels:
+  - defaults
+dependencies:
+  - numpy
+  - pandas
+  - statsmodels
+  - matplotlib
+  - jupyter
+  - jupyterlab
+  - conda-lock
+  - umap-learn
+  - seaborn
+prefix: C:\anaconda3\envs\dsip

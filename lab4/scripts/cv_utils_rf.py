@@ -8,11 +8,10 @@ from concurrent.futures import ProcessPoolExecutor
 import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import RandomForestClassifier
 from sklearn.impute import SimpleImputer
-from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import balanced_accuracy_score
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler
 
 RANDOM_STATE = 42
 COLUMN_NAMES = [
@@ -32,7 +31,6 @@ def load_single_image(path: Path, image_id: int) -> pd.DataFrame:
     return df
 
 
-
 def load_all_images(data_dir: Path) -> pd.DataFrame:
     files = [data_dir / "image1.txt", data_dir / "image2.txt", data_dir / "image3.txt"]
     frames = []
@@ -41,7 +39,6 @@ def load_all_images(data_dir: Path) -> pd.DataFrame:
             raise FileNotFoundError(f"Missing required data file: {f}")
         frames.append(load_single_image(f, i))
     return pd.concat(frames, ignore_index=True)
-
 
 
 def prepare_binary_data(data_dir: Path, feature_cols: List[str] | None = None) -> pd.DataFrame:
@@ -56,15 +53,13 @@ def prepare_binary_data(data_dir: Path, feature_cols: List[str] | None = None) -
     return df[keep_cols].copy()
 
 
-
-def build_logistic_pipeline(feature_cols: List[str]) -> Pipeline:
+def build_random_forest_pipeline(feature_cols: List[str]) -> Pipeline:
     preprocessor = ColumnTransformer(
         transformers=[
             (
                 "num",
                 Pipeline([
                     ("imputer", SimpleImputer(strategy="median")),
-                    ("scaler", StandardScaler()),
                 ]),
                 feature_cols,
             )
@@ -72,7 +67,14 @@ def build_logistic_pipeline(feature_cols: List[str]) -> Pipeline:
         remainder="drop",
     )
 
-    model = LogisticRegression(max_iter=2000, random_state=RANDOM_STATE)
+    model = RandomForestClassifier(
+        n_estimators=300,
+        max_depth=None,
+        min_samples_split=2,
+        min_samples_leaf=1,
+        random_state=RANDOM_STATE,
+        n_jobs=1,
+    )
 
     return Pipeline([
         ("prep", preprocessor),
@@ -80,12 +82,7 @@ def build_logistic_pipeline(feature_cols: List[str]) -> Pipeline:
     ])
 
 
-
 def make_group_folds(df: pd.DataFrame, group_col: str = "image_id") -> List[np.ndarray]:
-    """
-    Manual grouped folds: each unique image_id becomes one validation fold.
-    This gives K=3 folds for the three satellite images.
-    """
     folds = []
     for gid in sorted(df[group_col].unique()):
         valid_idx = df.index[df[group_col] == gid].to_numpy()
@@ -93,11 +90,8 @@ def make_group_folds(df: pd.DataFrame, group_col: str = "image_id") -> List[np.n
     return folds
 
 
-
 def cv_error_metric(y_true: np.ndarray, y_pred: np.ndarray) -> float:
-    """Validation error based on balanced accuracy."""
     return 1.0 - balanced_accuracy_score(y_true, y_pred)
-
 
 
 def _fit_and_score_fold(
@@ -113,7 +107,7 @@ def _fit_and_score_fold(
     X_valid = valid_df[feature_cols]
     y_valid = valid_df["cloud_binary"]
 
-    model = build_logistic_pipeline(feature_cols)
+    model = build_random_forest_pipeline(feature_cols)
     model.fit(X_train, y_train)
     y_pred = model.predict(X_valid)
 
@@ -126,7 +120,6 @@ def _fit_and_score_fold(
     }
 
 
-
 def run_cv_sequential(df: pd.DataFrame, feature_cols: List[str]) -> Tuple[pd.DataFrame, float, float, float]:
     folds = make_group_folds(df)
     t0 = time.perf_counter()
@@ -137,7 +130,6 @@ def run_cv_sequential(df: pd.DataFrame, feature_cols: List[str]) -> Tuple[pd.Dat
     mean_err = float(results_df["fold_error"].mean())
     var_err = float(results_df["fold_error"].var(ddof=1))
     return results_df, mean_err, var_err, runtime
-
 
 
 def run_cv_parallel(
@@ -161,10 +153,9 @@ def run_cv_parallel(
     return results_df, mean_err, var_err, runtime
 
 
-
 def describe_setup() -> str:
     return (
-        "Model f: logistic regression with median imputation + standardization, using all predictors.\n"
+        "Model f: random forest with median imputation, using all predictors.\n"
         "Evaluation metric m: validation error = 1 - balanced_accuracy.\n"
         "Number of folds K: 3.\n"
         "Fold splitting scheme: grouped by image_id so that each satellite image is a validation fold once."

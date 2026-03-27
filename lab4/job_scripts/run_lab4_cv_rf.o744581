@@ -1,0 +1,23 @@
+Loading python/3.12.12
+  Loading requirement: tcl/8.6.17
+========================================================================
+LAB 4 MANUAL CROSS-VALIDATION RUN (RANDOM FOREST)
+========================================================================
+Model f: random forest with median imputation, using all predictors.
+Evaluation metric m: validation error = 1 - balanced_accuracy.
+Number of folds K: 3.
+Fold splitting scheme: grouped by image_id so that each satellite image is a validation fold once.
+Data directory: /users/ptoofani/dsip/lab4/data
+Mode: parallel
+Rows used (confident labels only): 208061
+
+Fold-wise results:
+ validation_image_id  n_train  n_valid  fold_error
+                   1   137144    70917    0.127744
+                   2   125913    82148    0.086190
+                   3   153065    54996    0.462265
+
+Mean CV error: 0.22539978
+Variance of CV errors: 0.04251060
+Runtime (seconds): 133.25907837
+========================================================================
