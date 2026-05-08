@@ -1,0 +1,19 @@
+name: dsip_new
+channels:
+  - defaults
+dependencies:
+  - python=3.11
+  - pip
+  - pip: 
+      - h5py==3.16.0
+      - joblib==1.5.3
+      - jupyter==1.1.1
+      - jupyterlab==4.5.6
+      - matplotlib==3.10.8
+      - numpy==2.4.4
+      - pandas==3.0.2
+      - scikit-learn==1.8.0
+      - scipy==1.17.1
+      
+      
+prefix: C:\anaconda3\envs\dsip_new
